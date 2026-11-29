@@ -1,0 +1,30 @@
+# btc-5m-twap: K2's unit, the favourite held to settlement on Kalshi at 0.10 contract from the Kalshi host in
+# Stockholm (TZ-59, CANON PART II). Installed byte for byte as /etc/systemd/system/k2-bot.service on the Kalshi host
+# alone. Its stop is systemctl disable --now; the Boss's is «Стоп» in its Telegram chat; the last, the key's
+# deletion in his Kalshi account.
+[Unit]
+Description=K2 - the favourite held to settlement on Kalshi, from the Kalshi host
+Wants=network-online.target
+After=network-online.target time-sync.target
+StartLimitIntervalSec=3600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/root/k2-bot-svc
+ExecStart=/usr/bin/python3 -B -u /root/k2-bot-svc/k2-bot.py serve
+Environment=LC_ALL=C.UTF-8 TZ=UTC PYTHONIOENCODING=utf-8
+Restart=on-failure
+RestartSec=60
+RestartPreventExitStatus=2 3
+TimeoutStopSec=60
+MemoryMax=192M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/k2-bot
+StandardOutput=append:/var/lib/k2-bot/service.log
+StandardError=append:/var/lib/k2-bot/service.log
+
+[Install]
+WantedBy=multi-user.target
