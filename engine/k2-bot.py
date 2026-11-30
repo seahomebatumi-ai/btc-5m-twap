@@ -15,7 +15,7 @@ position to lose at once.
                    the venue's record of its order and the account's positions read again until they agree; its
                    positions settled, grouped into K2's units, and K2's reading at every CHECK_EVERY units; reports
                    and the one command that acts, «Стоп», in the Boss's pinned Telegram chat. It stops - every
-                   resting order of the account cancelled, a stop record that holds across restarts and boots,
+                   resting order of its subaccount cancelled, a stop record that holds across restarts and boots,
                    exit 3 - on «Стоп», on its realized loss reaching LOSS_STOP, on K2 reading NO EARN, on its money
                    and the venue's balance apart RECON_STRIKES reads running, on a fill or settlement not its own,
                    on a fill unconfirmed for PENDING_MAX_S, on its key refused, on the clock and on the disk floor.
@@ -28,6 +28,11 @@ position to lose at once.
                    first position bought through the unit's own order path, its fill confirmed by the venue's fills
                    and positions, its fee and the balance read; then the stop's drill: the Boss's «Стоп», every
                    resting order cancelled, the stop record written. Its record is prove-N.json; exit 4 on FAIL
+    reprove        G-REPROVE (TZ-63): this code proved over the unit's own state before it serves it, its order path
+                   TZ-59b's and proved there - every record of the account read naming subaccount SUB and read naming
+                   none, the two equal while no other subaccount has traded; the venue's records ingested, every order
+                   of the unit's confirmed and its subaccount's cash on shard 0, as Kalshi lists it, reconciled;
+                   then the stop's drill. Its record is prove-N.json; exit 4 on FAIL
     clear-stop     the stop record moved into the stop history, the chat's pending commands consumed: the one way
                    the unit starts again after a stop
     status         the unit's own records, counts and instants alone
@@ -43,7 +48,12 @@ token, an address, the chat's id, or more of the Key ID or an order's id than it
 Written for CryptoTZ/TZ-59-k2-unit.md, corrected by CryptoTZ/TZ-59a-k2-unit.md - the hook lets every mode open the
 null device, the self-test runs every mode under its own policy - and by CryptoTZ/TZ-59b-k2-unit.md, which replaces
 both: G-LOGINS admits the Boss's own root login of 2026-11-28 15:07:03 UTC and dates wtmp's sessions, the image's
-before the boot set apart. The TZ is the specification.
+before the boot set apart; and by CryptoTZ/TZ-63-km1-account.md: K2's money lives on the account's primary
+subaccount, SUB, and every read of the account and the cancel of every order name it - where none is named Kalshi
+serves the fills, settlements and orders of every subaccount, and KM1 trades from a subaccount of its own - and the
+mode reprove proves this code over the unit's own state before it serves it; and by CryptoTZ/TZ-63a-k2-balance.md:
+SUB's cash is read from Kalshi's listing of subaccount balances, since the balance_breakdown of GET /portfolio/balance
+counts every subaccount's cash on a shard, read naming one or not (TZ-63's report). The TZ is the specification.
 """
 
 import ast
@@ -146,6 +156,8 @@ CLOSE_GUARD_S = 60                       # and never in its last minute before i
 LOOKAHEAD_S = 7 * 86400                  # the listing: markets closing within a week
 PAGE_LIMIT, PAGES_MAX = 1000, 400        # a listing page, and the pages a pass reads at most
 SHARD = 0                                # the account's money is on shard 0 alone
+SUB = 0                                  # the account's primary subaccount, K2's (TZ-63): every read of the account
+                                         # and the cancel of every order name it - unnamed, Kalshi serves them all
 FEE_TYPES = ("quadratic", "quadratic_with_maker_fees")
 ATTESTED = ("Sports", "Elections", "Entertainment")
 ATTEST_MARGIN_S = 3600                   # attested categories skipped an hour before the attestation ends
@@ -186,10 +198,10 @@ REFUSED = []
 RESOLVED = set()
 COUNTS = {"lookups": 0, "requests": 0}
 NET = {"serve": (K_HOST, TG_HOST), "ready": (K_HOST, TG_HOST), "prove": (K_HOST, TG_HOST),
-       "find-chat": (TG_HOST,), "clear-stop": (TG_HOST,)}
+       "reprove": (K_HOST, TG_HOST), "find-chat": (TG_HOST,), "clear-stop": (TG_HOST,)}
 EXECS = {"logins": ("journalctl", "last"), "unit": ("systemctl",)}
-SIGNING = ("serve", "ready", "prove")
-WRITERS = {"serve": "var", "prove": "var", "clear-stop": "var", "find-chat": "chat"}
+SIGNING = ("serve", "ready", "prove", "reprove")
+WRITERS = {"serve": "var", "prove": "var", "reprove": "var", "clear-stop": "var", "find-chat": "chat"}
 WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 CHANGE_EVENTS = ("os.remove", "os.rename", "os.rmdir", "os.mkdir", "os.truncate", "os.chmod", "os.chown",
                  "os.utime", "os.link", "os.symlink", "shutil.rmtree", "shutil.copyfile")
@@ -326,6 +338,15 @@ def fr(x):
 def fx(s):
     """A Fraction from its own text, as this unit writes it. Pure."""
     return Fr(s) if isinstance(s, str) else None
+
+
+def sub_cash(rows, sub, shard):
+    """A subaccount's cash on a shard from Kalshi's listing of subaccount balances, GET
+    /portfolio/subaccounts/balances: the balance of its one row; None where the listing did not read or holds no such
+    row, or more than one (TZ-63a). Pure."""
+    found = [r for r in rows or [] if isinstance(r, dict) and r.get("subaccount_number") == sub and
+             r.get("exchange_index") == shard]
+    return fr(found[0].get("balance")) if len(found) == 1 else None
 
 
 def usd(x, places=2):
@@ -1117,17 +1138,13 @@ class Unit:
         return None
 
     def read_balance(self):
-        r = self.call("GET", "/portfolio/balance")
-        if r.status != 200 or not isinstance(r.doc, dict):
-            return None
-        bd = {x.get("exchange_index"): x.get("balance") for x in r.doc.get("balance_breakdown") or []
-              if isinstance(x, dict)}
-        if bd:
-            return fr(bd.get(SHARD))
-        return Fr(r.doc["balance"], 100) if isinstance(r.doc.get("balance"), int) else None
+        """Subaccount SUB's cash on shard SHARD, its own row of Kalshi's listing of subaccount balances: the
+        balance_breakdown of GET /portfolio/balance counts every subaccount's cash on a shard, read naming one or not
+        (TZ-63's report, F4). None where the listing does not read or holds no such row once."""
+        return sub_cash(self.pages("/portfolio/subaccounts/balances", {}, "subaccount_balances"), SUB, SHARD)
 
     def read_fills(self, since):
-        rows = self.pages("/portfolio/fills", {"min_ts": int(since), "limit": 1000}, "fills")
+        rows = self.pages("/portfolio/fills", {"min_ts": int(since), "limit": 1000, "subaccount": SUB}, "fills")
         if rows is None:
             return None
         found = []
@@ -1139,7 +1156,8 @@ class Unit:
         return found
 
     def read_settles(self, since):
-        rows = self.pages("/portfolio/settlements", {"min_ts": int(since), "limit": 1000}, "settlements")
+        rows = self.pages("/portfolio/settlements", {"min_ts": int(since), "limit": 1000, "subaccount": SUB},
+                          "settlements")
         if rows is None:
             return None
         found = []
@@ -1151,7 +1169,8 @@ class Unit:
         return found
 
     def read_positions(self):
-        rows = self.pages("/portfolio/positions", {"count_filter": "position", "limit": 1000}, "market_positions")
+        rows = self.pages("/portfolio/positions", {"count_filter": "position", "limit": 1000, "subaccount": SUB},
+                          "market_positions")
         if rows is None:
             return None
         return {p["ticker"]: fr(p.get("position_fp")) for p in rows if isinstance(p.get("ticker"), str)}
@@ -1406,7 +1425,7 @@ class Unit:
         """An order whose create's answer was lost, looked up by its client id in the market's orders, at most
         READS reads READ_GAP_S apart; None where it is not found."""
         for n in range(READS):
-            r = self.call("GET", "/portfolio/orders", query={"ticker": ticker, "limit": 100})
+            r = self.call("GET", "/portfolio/orders", query={"ticker": ticker, "limit": 100, "subaccount": SUB})
             if r.status == 200 and isinstance(r.doc, dict):
                 for o in r.doc.get("orders") or []:
                     if isinstance(o, dict) and o.get("client_order_id") == coid:
@@ -1523,12 +1542,12 @@ class Unit:
     # -- the stop --------------------------------------------------------------------------------------------------
 
     def stop(self, reason, detail=""):
-        """Every resting order of the account cancelled and read gone, the stop record written, the Boss told.
-        Returns 3, the exit systemd does not restart."""
-        r = self.k.call("DELETE", "/portfolio/events/orders")
+        """Every resting order of its subaccount, SUB, cancelled and read gone, the stop record written, the Boss
+        told. Returns 3, the exit systemd does not restart."""
+        r = self.k.call("DELETE", "/portfolio/events/orders", query={"subaccount": SUB})
         gone = None
         for n in range(READS):
-            q = self.k.call("GET", "/portfolio/orders", query={"status": "resting", "limit": 100})
+            q = self.k.call("GET", "/portfolio/orders", query={"status": "resting", "limit": 100, "subaccount": SUB})
             if q.status == 200 and isinstance(q.doc, dict) and not q.doc.get("orders"):
                 gone = n + 1
                 break
@@ -1832,14 +1851,12 @@ def ready_flow(paths, k, tg, K, clock=time.time):
             x.get("api_key_id") == k.key_id] if keys.status == 200 and isinstance(keys.doc, dict) else []
     f["scopes"] = sorted(mine[0].get("scopes") or []) if mine else None
     f["attest_exp"] = (keys.doc or {}).get("api_key_region_expiration_ts") if keys.status == 200 else None
-    bal = k.call("GET", "/portfolio/balance")
-    bd = {x.get("exchange_index"): x.get("balance") for x in (bal.doc or {}).get("balance_breakdown") or []
-          if isinstance(x, dict)} if bal.status == 200 and isinstance(bal.doc, dict) else {}
-    f["breakdown"] = bd
-    f["shard0"] = fr(bd.get(SHARD)) if bd else None
-    rest = k.call("GET", "/portfolio/orders", query={"status": "resting", "limit": 100})
+    sb = k.call("GET", "/portfolio/subaccounts/balances")
+    f["shard0"] = sub_cash((sb.doc or {}).get("subaccount_balances") if sb.status == 200 and isinstance(
+        sb.doc, dict) else None, SUB, SHARD)
+    rest = k.call("GET", "/portfolio/orders", query={"status": "resting", "limit": 100, "subaccount": SUB})
     f["resting"] = len(rest.doc.get("orders") or []) if rest.status == 200 and isinstance(rest.doc, dict) else None
-    pos = k.call("GET", "/portfolio/positions", query={"count_filter": "position", "limit": 1000})
+    pos = k.call("GET", "/portfolio/positions", query={"count_filter": "position", "limit": 1000, "subaccount": SUB})
     f["positions"] = len(pos.doc.get("market_positions") or []) if pos.status == 200 and isinstance(
         pos.doc, dict) else None
     try:
@@ -2045,6 +2062,148 @@ def mode_prove(paths=P, transport=None, tg_transport=None, clock=time.time, slee
     return 0 if rec.get("pass") else 4
 
 
+def reprove_flow(paths, k, tg, K, T, clock=time.time, sleep=time.sleep, drill_wait=DRILL_WAIT_S):
+    """G-REPROVE (TZ-63): this code proved over the unit's own state before it serves it - its order path TZ-59b's,
+    proved by TZ-59b's prove, and only its reads of the account and its cancel changed. Q1 to Q6 read; G-READS - every
+    record of the account read naming subaccount SUB and read naming none, the two equal while no other subaccount
+    has traded, and SUB's cash on shard 0 listed once by Kalshi's listing of subaccount balances; G-LEDGER - the
+    venue's records ingested by the unit's own reads, every order of its confirmed and SUB's cash on shard 0
+    reconciled with its money, at most READS reads; G-STOP - the drill: the Boss's «Стоп», every
+    resting order of subaccount SUB cancelled, the stop record. Each ask of the Boss printed before it is sent.
+    Returns the record."""
+    rec = {"code_sha256": code_sha(), "t": clock(), "kind": "reprove"}
+    st = load_json(paths.state) or {}
+    prior = [r for r in (load_json(p) or {} for p in prove_paths(paths))
+             if r.get("pass") is True and r.get("code_sha256") != rec["code_sha256"]]
+    sx = k.call("GET", "/exchange/status")
+    keys = k.call("GET", "/api_keys")
+    mine = [x for x in (keys.doc or {}).get("api_keys", []) if isinstance(x, dict) and
+            x.get("api_key_id") == k.key_id] if keys.status == 200 and isinstance(keys.doc, dict) else []
+    scopes = sorted(mine[0].get("scopes") or []) if mine else None
+    try:
+        bot = bool(tg.call("getMe").get("is_bot"))
+    except TgError:
+        bot = False
+    checks = {"Q1 the exchange trading": sx.status == 200 and isinstance(sx.doc, dict) and
+              sx.doc.get("trading_active") is True,
+              "Q2 this key listed, read and write::trade, bound to no other subaccount": bool(scopes) and
+              "read" in scopes and ("write::trade" in scopes or "write" in scopes) and
+              mine[0].get("subaccount") in (None, SUB),
+              "Q3 the unit's state, its start and B0": isinstance(st.get("start_ts"), int) and bool(st.get("b0")),
+              "Q4 a prove of an earlier code of the unit's read PASS": bool(prior),
+              "Q5 no stop record stands": stop_record(paths) is None,
+              "Q6 the bot answers, its chat pinned": bot}
+    rec["checks"] = checks
+    rec["prior"] = sorted({r.get("code_sha256") for r in prior})
+    if not print_checks("G-REPROVE Q", checks):
+        rec["pass"] = False
+        return rec
+    u = Unit(paths, k, tg, T, clock=clock, sleep=sleep)
+    start = int(u.st["start_ts"])
+    reads, equal = {}, True
+    for name, path, query, key, ident in (
+            ("fills", "/portfolio/fills", {"min_ts": start - 60, "limit": 1000}, "fills",
+             lambda x: x.get("fill_id") or x.get("trade_id")),
+            ("settlements", "/portfolio/settlements", {"min_ts": start - 60, "limit": 1000}, "settlements",
+             lambda x: "%s|%s" % (x.get("ticker"), x.get("revenue"))),
+            ("positions", "/portfolio/positions", {"count_filter": "position", "limit": 1000}, "market_positions",
+             lambda x: "%s|%s" % (x.get("ticker"), x.get("position_fp"))),
+            ("resting", "/portfolio/orders", {"status": "resting", "limit": 100}, "orders",
+             lambda x: x.get("order_id"))):
+        named = u.pages(path, dict(query, subaccount=SUB), key)
+        bare = u.pages(path, query, key)
+        a = None if named is None else sorted(str(ident(x)) for x in named)
+        b = None if bare is None else sorted(str(ident(x)) for x in bare)
+        same = a is not None and a == b
+        equal = equal and same
+        reads[name] = {"named": None if a is None else len(a), "bare": None if b is None else len(b), "equal": same}
+        out("G-READS %s: %s naming subaccount %d, %s naming none: %s" % (
+            name, reads[name]["named"], SUB, reads[name]["bare"], "equal" if same else "APART"))
+
+    rows = u.pages("/portfolio/subaccounts/balances", {}, "subaccount_balances")
+    mine = sub_cash(rows, SUB, SHARD)
+    others = None if rows is None else sum((fr(x.get("balance")) or Fr(0) for x in rows
+                                            if x.get("subaccount_number") != SUB and x.get("exchange_index") == SHARD),
+                                           Fr(0))
+    whole = k.call("GET", "/portfolio/balance")
+    bd = {x.get("exchange_index"): x.get("balance") for x in (whole.doc or {}).get("balance_breakdown") or []
+          if isinstance(x, dict)} if whole.status == 200 and isinstance(whole.doc, dict) else {}
+    top = k.call("GET", "/portfolio/balance", query={"subaccount": SUB, "exchange_index": SHARD})
+    topd = fr(top.doc.get("balance_dollars")) if top.status == 200 and isinstance(top.doc, dict) else None
+    six = lambda x: None if x is None else usd(x, 6)
+    reads["balance"] = {"subaccount": six(mine), "others": six(others), "breakdown": six(fr(bd.get(SHARD))),
+                        "top-level": six(topd), "listed": mine is not None}
+    equal = equal and mine is not None
+    out("G-READS cash on shard %d: subaccount %d %s and the other subaccounts %s, as Kalshi lists them; the "
+        "balance_breakdown %s; the top-level balance_dollars of a read naming subaccount %d and shard %d %s: %s" % (
+            SHARD, SUB, six(mine), six(others), six(fr(bd.get(SHARD))), SUB, SHARD, six(topd),
+            "listed" if mine is not None else "NOT LISTED"))
+    rec["reads"], rec["G-READS"] = reads, equal
+    led_reads, diff = None, None
+    if equal:
+        try:
+            u.load_venue()
+            for n in range(1, READS + 1):
+                u.ledger_cycle_quiet()
+                if not u.pending():
+                    ok_, diff = recon_reading(u.read_balance(), u.b0(), u.led(), len(u.fills) + len(u.settles))
+                    if ok_:
+                        led_reads = n
+                        break
+                sleep(BALANCE_GAP_S)
+        except Stop as s:
+            rec["stop"] = "%s %s" % (s.reason, s.detail)
+        u.save()
+    led = u.led()
+    rec["ledger"] = {"fills": len(u.fills), "settlements": len(u.settles), "keys": len(u.keys),
+                     "out": str(led["out"]), "back": str(led["back"]), "at_risk": str(led["at_risk"]),
+                     "diff": None if diff is None else str(diff), "reads": led_reads}
+    rec["G-LEDGER"] = led_reads is not None
+    out("G-LEDGER %s: fills %d, settlements %d, keys %d; at risk %s; the balance less the unit's money %s, at read %s"
+        % ("PASS" if rec["G-LEDGER"] else "FAIL", len(u.fills), len(u.settles), len(u.keys), usd(led["at_risk"], 4),
+           "unread" if diff is None else usd(diff, 6), led_reads))
+    stop_ok = False
+    if rec["G-READS"] and rec["G-LEDGER"]:
+        ask = ("K2 · проверка кнопки «Стоп» после обновления кода: нажмите «Стоп» в течение 30 минут. Бот "
+               "остановится и запишет остановку; затем его запустят снова на хосте.")
+        out("ASK the Boss in Telegram: %s" % ask)
+        tg.send(ask)
+        t_ask = clock()
+        while clock() - t_ask < drill_wait and not u.stop_reason:
+            u.due["tg"] = 0
+            u.poll(20)
+        if u.stop_reason == "Стоп":
+            u.stop("drill", "проверка кнопки")
+            sr = stop_record(paths) or {}
+            stop_ok = sr.get("reason") == "drill" and sr.get("cancel_all") == 204 and sr.get(
+                "resting_gone") is not None
+            rec["drill_s"] = round(sr.get("t", 0) - t_ask, 1)
+    rec["G-STOP"] = stop_ok
+    rec["pass"] = all(rec.get(g) for g in ("G-READS", "G-LEDGER", "G-STOP"))
+    return rec
+
+
+def mode_reprove(paths=P, transport=None, tg_transport=None, clock=time.time, sleep=time.sleep,
+                 drill_wait=DRILL_WAIT_S):
+    ok, checks = assert_kalshi_host() if transport is None else (True, {})
+    assert ok, "BLOCKED: not the Kalshi host"
+    floors() if transport is None else None
+    K, T, k, tg = open_venue(paths, transport, tg_transport)
+    if proved(paths, code_sha()):
+        out("G-REPROVE read PASS for this code already: not run again")
+        return 0
+    rec = reprove_flow(paths, k, tg, K, T, clock=clock, sleep=sleep, drill_wait=drill_wait)
+    n = len(prove_paths(paths)) + 1
+    write_private(os.path.join(paths.var, "prove-%d.json" % n), (json.dumps(rec, sort_keys=True, indent=1,
+                                                                             default=str) + "\n").encode())
+    for g in ("G-READS", "G-LEDGER", "G-STOP"):
+        out("%s %s" % (g, "PASS" if rec.get(g) else "FAIL"))
+    out("REPROVE record prove-%d.json: prior %s; drill %s s" % (n, [s[:12] for s in rec.get("prior", [])],
+                                                                rec.get("drill_s")))
+    out("G-REPROVE %s" % ("PASS" if rec.get("pass") else "FAIL"))
+    return 0 if rec.get("pass") else 4
+
+
 def clear_stop(paths, tg_transport=None, clock=time.time):
     """The stop record moved into the stop history, and the chat's updates read past, so that the «Стоп» that made it
     is never read again."""
@@ -2139,6 +2298,7 @@ class Fake:
     def __init__(self, clock, K, pub, kid, b0=Fr(5550, 100), chat=777001, lag=1):
         self.clock, self.K, self.pub, self.kid, self.chat, self.lag = clock, K, pub, kid, chat, lag
         self.balance, self.markets, self.series = b0, [], {}
+        self.subs = {}                   # the other subaccounts' balances on shard 0 (TZ-63)
         self.fills, self.settles, self.orders, self.positions = [], [], [], {}
         self.updates, self.sent, self.uid = [], [], 100
         self.attest = int(clock()) + 7 * 86400
@@ -2174,26 +2334,37 @@ class Fake:
             return self.reply(200, {"api_keys": [{"api_key_id": self.kid, "name": "k1-stockholm", "key_type":
                                                   "ed25519", "scopes": ["read", "write::trade"]}],
                                     "api_key_region_expiration_ts": self.attest})
+        sub = int(q["subaccount"]) if "subaccount" in q else None
+        mine = lambda x: sub is None or x.get("_sub", 0) == sub
+        bare = lambda x: {k: v for k, v in x.items() if not k.startswith("_")}
         if method == "GET" and p == "/portfolio/balance":
-            return self.reply(200, {"balance": int(self.balance * 100), "balance_breakdown": [
-                {"exchange_index": 0, "balance": "%.4f" % float(self.balance)},
-                {"exchange_index": 2, "balance": "0.0000"}]})
+            # as TZ-63 measured Kalshi: the breakdown counts every subaccount's cash on a shard, named or not; the
+            # top-level balance the named subaccount's, as Kalshi's page says
+            bal = self.balance if not sub else self.subs.get(sub, Fr(0))
+            whole = self.balance + sum(self.subs.values(), Fr(0))
+            return self.reply(200, {"balance": int(bal * 100), "balance_dollars": "%.6f" % float(bal),
+                                    "balance_breakdown": [{"exchange_index": 0, "balance": "%.4f" % float(whole)},
+                                                          {"exchange_index": 2, "balance": "0.0000"}]})
+        if method == "GET" and p == "/portfolio/subaccounts/balances":
+            rows = [{"subaccount_number": n, "exchange_index": 0, "balance": "%.6f" % float(v),
+                     "updated_ts": int(self.clock())} for n, v in [(0, self.balance)] + sorted(self.subs.items())]
+            return self.reply(200, {"subaccount_balances": rows})
         if method == "GET" and p == "/portfolio/orders":
-            rows = [o for o in self.orders if (q.get("ticker") in (None, o["ticker"]))
-                    and q.get("status") in (None, o["status"])]
+            rows = [bare(o) for o in self.orders if (q.get("ticker") in (None, o["ticker"]))
+                    and q.get("status") in (None, o["status"]) and mine(o)]
             return self.reply(200, {"orders": rows, "cursor": ""})
         if method == "GET" and p == "/portfolio/positions":
             rows = [{"ticker": t, "position_fp": "%.2f" % float(v), "exchange_index": 0}
-                    for t, v in sorted(self.positions.items()) if v]
+                    for t, v in sorted(self.positions.items()) if v and not sub]
             return self.reply(200, {"market_positions": rows, "event_positions": [], "cursor": ""})
         if method == "GET" and p == "/portfolio/fills":
             self.reads["fills"] += 1
-            rows = [f for f in self.fills if f["_seen"] <= self.reads["fills"] and
+            rows = [f for f in self.fills if f["_seen"] <= self.reads["fills"] and mine(f) and
                     q.get("order_id") in (None, f["order_id"]) and f["ts"] >= int(q.get("min_ts", 0))]
-            return self.reply(200, {"fills": [{k: v for k, v in f.items() if not k.startswith("_")} for f in rows],
-                                    "cursor": ""})
+            return self.reply(200, {"fills": [bare(f) for f in rows], "cursor": ""})
         if method == "GET" and p == "/portfolio/settlements":
-            rows = [s for s in self.settles if iso_epoch(s["settled_time"]) >= int(q.get("min_ts", 0))]
+            rows = [bare(s) for s in self.settles if iso_epoch(s["settled_time"]) >= int(q.get("min_ts", 0))
+                    and mine(s)]
             return self.reply(200, {"settlements": rows, "cursor": ""})
         if method == "GET" and p == "/markets":
             start = int(q.get("cursor") or 0)
@@ -2207,7 +2378,7 @@ class Fake:
             return self.order(json.loads(body.decode("utf-8")))
         if method == "DELETE" and p == "/portfolio/events/orders":
             for o in self.orders:
-                if o["status"] == "resting":
+                if o["status"] == "resting" and mine(o):
                     o["status"] = "canceled"
             return self.reply(204, None)
         return self.reply(404, {"error": {"code": "not_found", "message": p}})
@@ -2515,11 +2686,14 @@ def mode_selftest():
     ok(policy("serve", "open", (tp.var + "/state.json", "w", None), tp) is None and
        policy("serve", "open", ("/etc/passwd", "w", None), tp) is not None and
        policy("status", "open", (tp.key, "r", None), tp) is not None and
+       policy("reprove", "open", (tp.key, "r", None), tp) is None and
+       policy("reprove", "open", (tp.var + "/prove-2.json", "xb", None), tp) is None and
        policy("logins", "open", ("/var/lib/l1-bot/x", "r", None), tp) is not None, "writes, the key, other units")
     ok(policy("serve", "subprocess.Popen", ("systemctl", ["systemctl"]), tp) is not None and
        policy("unit", "subprocess.Popen", ("systemctl", ["systemctl"]), tp) is None, "processes by mode")
     ok(all(policy(m, "open", (os.devnull, None, os.O_RDWR), tp) is None for m in
-           ("serve", "host", "logins", "find-chat", "ready", "prove", "clear-stop", "status", "unit", "selftest")) and
+           ("serve", "host", "logins", "find-chat", "ready", "prove", "reprove", "clear-stop", "status", "unit",
+            "selftest")) and
        policy("logins", "open", ("/dev/sda", None, os.O_RDWR), tp) is not None,
        "the null device opened in every mode, a sink; no other device")
     # the flows, on a temporary tree and the stand-in
@@ -2649,6 +2823,64 @@ def mode_selftest():
             ok(mode_status(paths) == 0, "status")
         with under("clear-stop"):
             clear_stop(paths, fk.telegram)
+        # TZ-63: KM1's fill, settlement and resting order on subaccount 1, and its balance, are not K2's - the unit
+        # names subaccount SUB on every read and runs on; a read naming none lists them, as TZ-59b's code read
+        km = dict(fk.fills[0], fill_id="f-km1", order_id="km1-order", ticker="KM-E1-M", _seen=0, _sub=1,
+                  subaccount_number=1, is_taker=False, fee_cost="0.000000")
+        fk.fills.append(km)
+        fk.settles.append({"ticker": "KM-E1-N", "event_ticker": "KM-E1", "market_result": "yes", "revenue": 10,
+                           "settled_time": iso(clk()), "fee_cost": "0.0000", "yes_count_fp": "0.10",
+                           "no_count_fp": "0.00", "exchange_index": 0, "_sub": 1})
+        fk.orders.append({"order_id": "km1-rest", "client_order_id": "km1-x", "ticker": "KM-E1-M", "status":
+                          "resting", "fill_count_fp": "0.00", "_sub": 1})
+        fk.subs[1] = Fr(50)
+        with under("serve"):
+            rc = mode_serve(paths, fk.kalshi, fk.telegram, clock=clk, sleep=clk.sleep, max_loops=3)
+        ok(rc == 0 and stop_record(paths) is None,
+           "KM1's fill, settlement, resting order and balance on subaccount 1 leave K2 running")
+        # TZ-63a: the breakdown counts subaccount 1's cash, as TZ-63 measured Kalshi; the unit's balance does not
+        whole = json.loads(fk.kalshi("GET", K_HOST, K_PREFIX + "/portfolio/balance?subaccount=0", [])[2])
+        ok(abs(fr(whole["balance_breakdown"][0]["balance"]) - fk.balance - Fr(50)) <= Fr(1, 10000),
+           "the stand-in as TZ-63 measured Kalshi: the balance_breakdown counts every subaccount's cash on the shard")
+        with under("reprove"):
+            K_, T_, k_, tg_ = open_venue(paths, fk.kalshi, fk.telegram)
+            mine_ = Unit(paths, k_, tg_, T_, clock=clk, sleep=clk.sleep).read_balance()
+        ok(mine_ is not None and abs(mine_ - fk.balance) <= Fr(1, 10 ** 6),
+           "the unit's balance its subaccount's own, %s: subaccount 1's 50 USD not counted" % (
+               usd(mine_, 4) if mine_ is not None else None))
+        listed = json.loads(fk.kalshi("GET", K_HOST, K_PREFIX + "/portfolio/fills?min_ts=0", [])[2])["fills"]
+        ok(any(f["fill_id"] == "f-km1" for f in listed), "a read naming no subaccount lists KM1's fill")
+        fk.push("Стоп")
+        with under("serve"):
+            rc = mode_serve(paths, fk.kalshi, fk.telegram, clock=clk, sleep=clk.sleep, max_loops=3)
+        ok(rc == 3 and [o["status"] for o in fk.orders if o["order_id"] == "km1-rest"] == ["resting"] and
+           stop_record(paths).get("resting_gone") is not None, "«Стоп» cancels its own subaccount's orders alone")
+        with under("clear-stop"):
+            clear_stop(paths, fk.telegram)
+        # G-REPROVE over the unit's state, after a prove of an earlier code - TZ-59b's in production, stood in here
+        p1 = load_json(paths.var + "/prove-1.json")
+        os.remove(paths.var + "/prove-1.json")
+        write_private(paths.var + "/prove-1.json", (json.dumps(dict(p1, code_sha256="0" * 64)) + "\n").encode())
+        K_, T_, k_, tg_ = open_venue(paths, fk.kalshi, fk.telegram)
+        with under("reprove"):
+            neg = reprove_flow(paths, k_, tg_, K_, T_, clock=clk, sleep=clk.sleep, drill_wait=60)
+        ok(neg["G-READS"] is False and neg["pass"] is False and stop_record(paths) is None and
+           not os.path.exists(paths.var + "/prove-2.json"),
+           "G-REPROVE's reads FAIL while another subaccount has traded, and no drill is asked")
+        fk.fills.remove(km)
+        fk.settles = [s for s in fk.settles if s.get("_sub", 0) == 0]
+        fk.orders = [o for o in fk.orders if o.get("_sub", 0) == 0]
+        fk.push("Стоп")
+        with under("reprove"):
+            rc = mode_reprove(paths, fk.kalshi, fk.telegram, clock=clk, sleep=clk.sleep, drill_wait=120)
+        rec2 = load_json(paths.var + "/prove-2.json") or {}
+        ok(rc == 0 and rec2.get("pass") is True and rec2.get("code_sha256") == code_sha() and
+           rec2.get("prior") == ["0" * 64] and proved(paths, code_sha()) is not None,
+           "G-REPROVE PASS: %s" % {g: rec2.get(g) for g in ("G-READS", "G-LEDGER", "G-STOP")})
+        ok((stop_record(paths) or {}).get("reason") == "drill" and rec2.get("G-STOP") is True,
+           "the reprove's drill: the stop record")
+        with under("clear-stop"):
+            clear_stop(paths, fk.telegram)
         # losses up to the stop: every new market lost
         fk.markets = [syn_market("L%d-E%d-M" % (i, i), clk(), "0.9000", "0.9200", end_in=1800)
                       for i in range(1, 600)]
@@ -2753,6 +2985,8 @@ def main(argv):
             rc = mode_ready()
         elif mode == "prove":
             rc = mode_prove()
+        elif mode == "reprove":
+            rc = mode_reprove()
         elif mode == "clear-stop":
             rc = clear_stop(P)
         elif mode == "status":
@@ -2762,7 +2996,8 @@ def main(argv):
         elif mode == "selftest":
             rc = mode_selftest()
         else:
-            out("usage: k2-bot.py serve|host|logins|find-chat|ready|prove|clear-stop|status|unit LABEL|selftest")
+            out("usage: k2-bot.py serve|host|logins|find-chat|ready|prove|reprove|clear-stop|status|unit LABEL|"
+                "selftest")
             rc = 2
     finally:
         out("END %s; %s" % (mode, peak_line()))
