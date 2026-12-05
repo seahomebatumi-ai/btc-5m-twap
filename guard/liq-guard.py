@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""liq-guard.py - the liquidation guard, its third version (TZ-66; TZ-55's second, CANON PART VII): the Boss's Binance
+"""liq-guard.py - the liquidation guard, its third version (TZ-66, refined by TZ-68; TZ-55's second, CANON PART VII): the Boss's Binance
 USD-M futures positions read every five seconds through a key that can read and nothing else. Since TZ-66 each position
 is followed from its opening to its close - told when opened, added to, cut or given margin, and closed with its result
 after fees and funding, read from Binance's own fills - into a record with three months of history, «Итоги»; «Детали»
@@ -94,7 +94,7 @@ TG_PER_PASS = 5              # Telegram messages sent in one pass; the rest wait
 COOLDOWN_S = 15              # a host that failed at the network is not tried again for this long
 HEARTBEAT_UTC = (19, 0)       # 23:00 in Batumi
 LOCAL = dt.timezone(dt.timedelta(hours=4))     # Batumi: UTC+4, no daylight saving
-VERSION = 3
+VERSION = 3                   # stays 3 whatever is refined - the Boss's instruction of 2026-12-05 (TZ-68)
 MORNING_LOCAL = (10, 0)       # «Сторож активен» at 10:00 in Batumi - the Boss's hour (TZ-66)
 CLEAN_GAP_S = 120             # a start this soon after a clean stop of the same code says nothing in the chat
 ORDERS_S = 60                 # stop and limit orders read this often while a position is open: weight 40 + 40 a minute
@@ -104,6 +104,7 @@ NEW_LIVE_S = 600              # a new position's card kept live this long: a sto
 SETTLE_EVERY_S, SETTLE_GIVEUP_S = 10, 3600   # a closed trade's fills read again until they account for it
 HIST_DAYS = 89                # the history reaches this far back: Binance keeps three months of fills and income
 WEEK_MS = 7 * 86400 * 1000    # userTrades' and forceOrders' longest window
+HIST_TRIES = 3                # a step of the history refused this many passes in a row is passed over (TZ-68)
 QTY_EPS = 1e-9
 ADD_REL = 0.01                # a size up by 1% is an add, down by 1% a partial close
 WALLET_REL, WALLET_MIN = 0.005, 1.0   # an isolated wallet up this share and this many USDT, its size unchanged: margin
@@ -1074,11 +1075,11 @@ def help_card(th, target, profit_from):
             "💰 <b>Прибыль</b> — от %s от входа: каждый новый рекорд (+3 пункта, дальше +25%%), откат от пика на треть "
             "и на половину прибыли.\n\n"
             "📋 <b>Детали</b> — карточка каждой позиции; стрелка ⌄ раскрывает всё: цены, маржу, стоп и тейк, сколько "
-            "маржи до цели (кнопка копирует сумму), лучшую и худшую цену, правило ADV-3.\n"
+            "маржи до цели (кнопка копирует сумму), лучшую и худшую цену.\n"
             "🆕 Новая позиция, добор, частичное закрытие, маржа — сторож пишет сам; закрытая сделка — с итогом после "
             "комиссий и фандинга.\n"
-            "📊 <b>Итоги</b> — успешных сделок, чистый результат, лонги и шорты, по правилу и против; что видно по "
-            "цифрам. История — за 3 месяца из Binance.\n"
+            "📊 <b>Итоги</b> — успешных сделок, чистый результат, лонги и шорты, по тренду и против него; что видно по "
+            "цифрам. Тренд — куда шла монета 2–16 недель до входа, по правилу бота-советника. История — за 3 месяца из Binance.\n"
             "🛡 В 10:00 — «Сторож активен»; сверху чата — живая панель.\n\n"
             "🟢 лонг · 🔴 шорт — цвет в начале каждого сигнала.\nКнопки внизу: Статус · Детали · Итоги · Настройки · "
             "Тест · Помощь." % (
@@ -1257,18 +1258,6 @@ def orders_line(stop, tp, liq, side):
     return s + " · " + t
 
 
-def rule_line(rule, side):
-    """ADV-3's state for the coin at the last daily close - the frozen rule's signal and its sum of four signs - and
-    whether the position goes with it; the advisor's rating beside it. Pure."""
-    if not rule:
-        return None
-    sig, total, rung = rule
-    name = {1: "LONG", -1: "SHORT", 0: "вне рынка"}[sig]
-    want = 1 if side == "LONG" else -1
-    how = "по правилу" if sig == want else "против правила" if sig == -want else "правило вне рынка"
-    return "🧭 ADV-3: %s (%s) — %s · %d/5" % (name, ("+" if total > 0 else "") + ru(total, 0), how, rung)
-
-
 def plain_buttons(buttons):
     """`buttons` as the second version sent them - no colour, no copy button - for a Telegram that refuses the newer
     kinds: an alarm's card never waits on a decoration. Pure."""
@@ -1294,7 +1283,8 @@ def hint_short(p, mmr, target):
 def position_card(p, mmr, th, target, t, trade=None, orders=None, rule=None, n_pct=None):
     """A position's card for «Детали»: three lines that read collapsed - its side and leverage, its distance to
     liquidation and stage, its PnL - and the rest in an expandable quote. `trade` is its tracked memory, `orders` the
-    open orders, `rule` ADV-3's state, `n_pct` the coin's ordinary day. Pure."""
+    open orders, `n_pct` the coin's ordinary day; `rule`, ADV-3's state, is not shown - the Boss's instruction of
+    2026-12-05 (TZ-68). Pure."""
     d = distance_pct(p)
     r = days_of_range(d, n_pct)
     em, lvl = risk_mark(d, th, r)
@@ -1304,7 +1294,7 @@ def position_card(p, mmr, th, target, t, trade=None, orders=None, rule=None, n_p
         lines.append("♾ Ликвидации нет")
     else:
         lines.append("%s До ликвидации <b>%s</b>%s%s" % (em, pct(d), " · ступень %d" % lvl if lvl else "",
-                                                       " · %s дн. хода" % ru(r, 1) if r is not None else ""))
+                                                       " · дневной ход %s" % pct(n_pct) if n_pct else ""))
     g = gain_pct(p["side"], p["entry"], p["mark"]) if p.get("entry") and p.get("mark") else None
     roe = roe_pct(p)
     if p.get("upnl") is not None:
@@ -1330,9 +1320,6 @@ def position_card(p, mmr, th, target, t, trade=None, orders=None, rule=None, n_p
     if trade and trade.get("adds"):
         q.append("➕ Доборов %d%s" % (trade["adds"], " · в минус %d" % trade["adds_down"] if trade.get("adds_down")
                                          else ""))
-    rl = rule_line(rule, p["side"])
-    if rl:
-        q.append(rl)
     lines.append("<blockquote expandable>%s</blockquote>" % "\n".join(q))
     return "\n".join(lines)
 
@@ -1383,7 +1370,7 @@ def details_buttons(positions, mmrs, target):
 
 def new_card(p, mmr, th, t, rule=None, n_pct=None, account=None, stop=None, tp=None, orders_known=False):
     """(text, buttons) of a position opened: its entry, size and margin, its distance to liquidation, and in a quote
-    what it risks, its stop and ADV-3's state. Pure."""
+    what it risks and its stop; `rule`, ADV-3's state, is not shown (TZ-68). Pure."""
     d = distance_pct(p)
     r = days_of_range(d, n_pct)
     em, lvl = risk_mark(d, th, r)
@@ -1393,7 +1380,7 @@ def new_card(p, mmr, th, t, rule=None, n_pct=None, account=None, stop=None, tp=N
     if d is None:
         lines.append("♾ Ликвидации нет")
     else:
-        lines.append("%s До ликвидации <b>%s</b>%s" % (em, pct(d), " · %s дн. хода" % ru(r, 1) if r is not None
+        lines.append("%s До ликвидации <b>%s</b>%s" % (em, pct(d), " · дневной ход %s" % pct(n_pct) if n_pct
                                                       else ""))
     q = []
     if p.get("liq"):
@@ -1405,9 +1392,6 @@ def new_card(p, mmr, th, t, rule=None, n_pct=None, account=None, stop=None, tp=N
         q.append("⚖️ Кросс-маржа: под риском весь баланс фьючерсов")
     if orders_known:
         q.append(orders_line(stop, tp, p.get("liq"), p["side"]))
-    rl = rule_line(rule, p["side"])
-    if rl:
-        q.append(rl)
     q.append("<i>Карточка живая 10 мин: выставишь стоп — появится здесь.</i>")
     lines.append("<blockquote expandable>%s</blockquote>" % "\n".join(q))
     return "\n".join(lines), None
@@ -1469,8 +1453,6 @@ def close_card(tr, total=None):
     st = []
     if tr.get("stop") is not None:
         st.append("🛑 стоп-ордер %s" % ("был" if tr["stop"] else "не стоял"))
-    if tr.get("rule") is not None:
-        st.append("🧭 ADV-3 на входе: %s" % {1: "по правилу", -1: "против", 0: "вне рынка"}[tr["rule"]])
     if st:
         q.append(" · ".join(st))
     if total:
@@ -1640,10 +1622,19 @@ def median(xs):
     return None if not n else xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2.0
 
 
+def trend_of(trade):
+    """With the trend or against it: ADV-3's own signal at the entry, as the record keeps it - LONG 1, SHORT -1, out 0 -
+    read with the trade's side, so that a short under a SHORT signal goes with it (TZ-68); None where unknown. Pure."""
+    r = trade.get("rule")
+    if r not in (-1, 0, 1):
+        return None
+    return r if trade.get("side") == "LONG" else -r
+
+
 def facts_of(trips):
-    """What the record shows, each a fact with its numbers and never advice - averaging down, holding losers, liquidations,
-    trading without a stop, against ADV-3 - each where both its groups hold FACT_MIN trades, the largest difference
-    first; at most three. Pure."""
+    """What the record shows, each a fact with its numbers and never advice - liquidations, first, wherever there is
+    one; averaging down, trading without a stop and against the trend, each where both its groups hold FACT_MIN trades;
+    losses held longer than gains; at most three. Pure."""
     out = []
 
     def split(name, yes, no, text):
@@ -1655,8 +1646,8 @@ def facts_of(trips):
           "Доборы в минус: %s, итог %s USDT; без них — %s")
     split("stop", lambda x: x.get("stop") is False, lambda x: x.get("stop") is True,
           "Без стоп-ордера: %s, итог %s USDT; со стопом — %s")
-    split("rule", lambda x: x.get("rule") == -1, lambda x: x.get("rule") == 1,
-          "Против ADV-3: %s, итог %s USDT; по правилу — %s")
+    split("rule", lambda x: trend_of(x) == -1, lambda x: trend_of(x) == 1,
+          "Против тренда: %s, итог %s USDT; по тренду — %s")
     wins = [x["t1"] - x["t0"] for x in trips if x["net"] > 0]
     loss = [x["t1"] - x["t0"] for x in trips if x["net"] <= 0]
     if len(wins) >= FACT_MIN and len(loss) >= FACT_MIN:
@@ -1672,7 +1663,7 @@ def facts_of(trips):
 
 def results_text(trips, t, since=None):
     """«Итоги»: the record's success rate with its interval, the result after fees and funding with its line, a table
-    by side and by ADV-3 at the entry, and two quotes - the figures and what they show. Pure."""
+    by side and by the trend at the entry, and two quotes - the figures and what they show. Pure."""
     if not trips:
         return ("📊 <b>Итоги</b>\nЗакрытых сделок пока нет. Сторож запишет каждую — с комиссиями и фандингом; "
                 "история за три месяца подгружается из Binance.")
@@ -1686,7 +1677,7 @@ def results_text(trips, t, since=None):
                                                 spark([x["net"] for x in sorted(trips, key=lambda x: x["t1"])])))
     rows = [("", "Сделок", "Успех", "Итог")]
     for name, sel in (("Лонги", lambda x: x["side"] == "LONG"), ("Шорты", lambda x: x["side"] == "SHORT"),
-                      ("По ADV-3", lambda x: x.get("rule") == 1), ("Против ADV-3", lambda x: x.get("rule") == -1)):
+                      ("По тренду", lambda x: trend_of(x) == 1), ("Против тренда", lambda x: trend_of(x) == -1)):
         g = group([x for x in trips if sel(x)])
         if g[0]:
             rows.append((name, str(g[0]), "%d%%" % round(100.0 * g[1] / g[0]), sm(g[2])))
@@ -1858,6 +1849,7 @@ class Guard:
             os.path.exists(os.path.join(var, "trades-open.json")) else None if track else {}
         self.settling, self.hist_job, self.bg_left = [], None, 0
         self.history_done = st.get("history_done") if isinstance(st.get("history_done"), str) else None
+        self.history_skipped = st.get("history_skipped") if isinstance(st.get("history_skipped"), int) else 0
         self.orders, self.orders_t, self.account, self.account_t = None, 0.0, None, 0.0
         self.rules, self.ranges, self.rules_day, self.kcache = {}, {}, {}, {}
         self.morning_day = st.get("morning_day")
@@ -1909,7 +1901,8 @@ class Guard:
                "outbox": len(self.outbox), "disk_faults": self.disk_faults, "pid": os.getpid(),
                "version": VERSION, "code": self.code, "stopped_at": None, "morning_day": self.morning_day,
                "panel": self.panel_on, "panel_id": self.panel_id, "effects_ok": self.effects_ok,
-               "history_done": self.history_done, "trades_open": len(self.open_trades or {}),
+               "history_done": self.history_done, "history_skipped": self.history_skipped,
+               "trades_open": len(self.open_trades or {}),
                "settling": len(self.settling), "adv3": self.adv is not None}
         self.next_state = t + STATE_S
         if self.track_on and self.open_trades is not None:
@@ -1942,7 +1935,7 @@ class Guard:
         self.last_error = self.scrub("%s: %s" % (where, e))[:300]
         if self.err_last[0] != self.last_error or t - self.err_last[1] >= ERR_EVERY_S:
             self.err_last = (self.last_error, t)
-            self.journal("error", where=where, error=self.last_error)
+            self.journal("error", where=where, error=self.last_error, kind=type(e).__name__)
 
     # -- sending -----------------------------------------------------------------------------------------------------
     def say(self, text, quiet=False, buttons=None, card=None, newcard=None, details=None, effect=None):
@@ -2885,19 +2878,24 @@ class Guard:
                     h["i"], h["w"] = h["i"] + 1, 0
             elif h["stage"] == "trips":
                 cut = h["end"] / 1000.0
-                rates = {}
+                rates, kept = {}, []
                 for sym, fills in sorted(h["fills"].items()):
                     for f in fills:
                         a = f.get("commissionAsset")
                         if a and a not in ("USDT", "USDC", "BUSD", "FDUSD") and a not in rates:
-                            rates[a] = self.bn.ticker(a + "USDT")
+                            try:
+                                rates[a] = self.bn.ticker(a + "USDT")
+                            except Exception as e:
+                                self.err("history", e)
+                                rates[a] = None
                     pos = {ps: v for (s, ps), v in h["pos"].items() if s == sym}
                     trips, _s = trips_of(sym, fills, pos or {"BOTH": 0.0}, h["liq"], rates)
                     for x in trips:
                         if x["t1"] < cut:
                             x["funding"] = funding_for(x, h["fund"])
                             x.update(src="history", net=x["pnl"] - x["fee"] + x["funding"], rule=None)
-                            h["trips"].append(x)
+                            kept.append(x)
+                h["trips"] = kept
                 h["stage"], h["i"] = "rules", 0
                 h["rsyms"] = sorted({x["sym"] for x in h["trips"]})
             elif h["stage"] == "rules":
@@ -2915,11 +2913,39 @@ class Guard:
                                                          for s, d, t1 in have)]
                 self.append_trades(sorted(new, key=lambda x: x["t1"]))
                 self.history_done, self.hist_job = utc(h["end"] / 1000.0), None
+                self.history_skipped = len(h.get("skipped", []))
                 self.journal("history", stage="done", trips=len(new), held=len(h["trips"]) - len(new),
-                             symbols=len(h["syms"]))
+                             symbols=len(h["syms"]), skipped=self.history_skipped)
                 self.save_state()
         except Exception as e:
             self.err("history", e)
+            at = (h["stage"], h["i"], h["w"])
+            h["fails"] = h.get("fails", 0) + 1 if h.get("fail_at") == at else 1
+            h["fail_at"] = at
+            if h["fails"] >= HIST_TRIES:
+                self.history_skip(h)
+
+    def history_skip(self, h):
+        """A step of the history Binance refused HIST_TRIES passes in a row, passed over - so that one coin it no longer
+        serves, or one window it refuses, cannot hold the history up for ever (TZ-68): a coin's fills go with it, and
+        «Итоги» says how many coins were not read."""
+        what, h["fails"], h["fail_at"] = h["stage"], 0, None
+        if what == "income":
+            h["stage"] = "funding"
+        elif what == "funding":
+            h["fund"], h["stage"] = [], "force"
+        elif what == "force":
+            hi = h["end"] - h["w"] * WEEK_MS
+            h["w"] += 1
+            if hi - WEEK_MS + 1 <= h["start"]:
+                h["stage"], h["w"] = "fills", 0
+        elif what == "fills":
+            h["fills"].pop(h["syms"][h["i"]], None)
+            h.setdefault("skipped", []).append(h["syms"][h["i"]])
+            h["i"], h["w"] = h["i"] + 1, 0
+        elif what == "trips":
+            h["trips"], h["stage"], h["i"], h["rsyms"] = [], "rules", 0, []
+        self.journal("history", stage="skip", step=what)
 
     def morning(self):
         """«Сторож активен» at MORNING_LOCAL in Batumi, once a day, within its first fifteen minutes, quietly."""
@@ -2991,6 +3017,9 @@ class Guard:
             done = (h["i"] / max(1, len(h["syms"]))) if h and h["stage"] == "fills" else 0.0
             text += "\n<i>⏳ История за 3 месяца подгружается из Binance%s — итоги дополнятся.</i>" % (
                 " (%d%%)" % round(100 * done) if done else "")
+        elif self.history_skipped:
+            text += "\n<i>Монет, которые Binance уже не отдаёт за 3 месяца: %d — их сделок в итогах нет.</i>" % (
+                self.history_skipped)
         buttons = [[{"text": "🔄 Обновить", "callback_data": "res:r"}]]
         if edit_id:
             try:
@@ -3050,7 +3079,7 @@ def mode_secrets(tty=None, etc=ETC, uid=0):
     its form, three times at most, written once by exclusive create, 0600; one already in place and of its form is
     kept. Printed: written, kept or skipped, and the bytes - never a value."""
     tty = tty or Tty()
-    tty.say("Сторож · ТЗ-66: учётные данные. Ввод скрыт; ничего из введённого не попадает ни в журнал, ни в отчёт.")
+    tty.say("Сторож: учётные данные. Ввод скрыт; ничего из введённого не попадает ни в журнал, ни в отчёт.")
     rc = 0
     for name, _form, required, prompt in CREDENTIALS:
         path = os.path.join(etc, name)
@@ -3262,7 +3291,7 @@ def mode_prove(net=None, etc=ETC, var=VAR, uid=0, now=time.time, sleep=time.slee
          else "; ".join(errs))
     me, e = tried("telegram", lambda: tg.call("getMe"))
     if e is None:
-        _s, e = tried("telegram", lambda: tg.send(creds["tg-chat"], "🛡 Сторож · проверка связи (ТЗ-66)."))
+        _s, e = tried("telegram", lambda: tg.send(creds["tg-chat"], "🛡 Сторож · проверка связи."))
     gate("G-TG", e is None, "getMe and one message to the pinned chat" if e is None else e)
     chat = int(creds["tg-chat"])
     offset = [0]
@@ -3341,7 +3370,7 @@ def mode_prove(net=None, etc=ETC, var=VAR, uid=0, now=time.time, sleep=time.slee
     if all(g["pass"] for g in gates):
         tried("telegram", lambda: tg.call("getUpdates", offset=offset[0], timeout=0,
                                           allowed_updates=["message", "callback_query"]))
-        r, e = tried("alarm", lambda: po.send("🛡 Сторож · проверка звонка (ТЗ-66)",
+        r, e = tried("alarm", lambda: po.send("🛡 Сторож · проверка звонка",
                                                "Нажми «Подтвердить» — так проверяется, что звонок будит тебя.", 2,
                                                TEST_EXPIRE_S, SOUND["test"]))
         acked, waited = False, 0
@@ -3381,6 +3410,17 @@ def mode_prove(net=None, etc=ETC, var=VAR, uid=0, now=time.time, sleep=time.slee
     return 0 if passed else 4
 
 
+def error_kind(ev):
+    """An error event of the journal by its kind alone - the first word of where it happened, and the far end's status
+    and code or the exception's class - so that `status` names what fails and prints no symbol, price or text of the
+    Boss's (TZ-68). Pure."""
+    w = re.match(r"[a-z]+", str(ev.get("where") or ""))
+    m = re.search(r" answered (\d{3}): (-?\d{1,6})?", str(ev.get("error") or ""))
+    k = ("HTTP %s%s" % (m.group(1), " " + m.group(2) if m.group(2) else "")) if m else \
+        (ev.get("kind") if re.fullmatch(r"[A-Za-z]{1,40}", str(ev.get("kind") or "")) else "other")
+    return "%s %s" % (w.group(0) if w else "other", k)
+
+
 def mode_status(var=VAR):
     """The guard's own state from its files: counts, states and instants - no symbol, price, size or margin."""
     path = os.path.join(var, "state.json")
@@ -3392,17 +3432,24 @@ def mode_status(var=VAR):
     keys = ("at", "started", "last_ok", "polls_ok", "polls_err", "positions", "with_liquidation", "watched", "engaged",
             "alarms_open", "side_apps", "blind", "key_ok", "key_checked", "dead_man", "outbox", "disk_faults",
             "thresholds", "target", "profit_from", "pid", "version", "trades_open", "settling", "history_done",
-            "panel", "effects_ok", "adv3")
+            "panel", "effects_ok", "adv3", "history_skipped")
     out("STATUS " + "; ".join("%s %s" % (k, st.get(k)) for k in keys))
     jd = os.path.join(var, "journal")
     files = sorted(os.listdir(jd)) if os.path.isdir(jd) else []
-    evs = {}
+    evs, errs = {}, {}
     for f in files[-2:]:
         with open(os.path.join(jd, f), encoding="utf-8") as fh:
             for ln in fh:
-                e = json.loads(ln).get("ev")
+                d = json.loads(ln)
+                e = d.get("ev")
                 evs[e] = evs.get(e, 0) + 1
+                if e == "error":
+                    k = error_kind(d)
+                    errs[k] = errs.get(k, 0) + 1
     out("STATUS journal files %d; events in the last two: %s" % (len(files), dict(sorted(evs.items()))))
+    out("STATUS errors in the last two by kind: %s" % (", ".join("%s x%d" % (k, n) for k, n in
+                                                                  sorted(errs.items(), key=lambda x: (-x[1], x[0])))
+                                                        or "none"))
     return 0
 
 
@@ -3576,6 +3623,8 @@ class FakeNet:
                 return 200, json.dumps(self.algo).encode()
             if host == FAPI and u.path == "/fapi/v1/openOrders":
                 return 200, json.dumps(self.plain).encode()
+            if host == FAPI and u.path == "/fapi/v1/userTrades" and q.get("symbol", [""])[0] == "DEADUSDT":
+                return 400, json.dumps({"code": -1121, "msg": "Invalid symbol."}).encode()
             if host == FAPI and u.path in ("/fapi/v1/userTrades", "/fapi/v1/income", "/fapi/v1/forceOrders"):
                 lo, hi = int(q["startTime"][0]), int(q["endTime"][0])
                 assert u.path == "/fapi/v1/income" or hi - lo <= WEEK_MS, "a window over seven days"
@@ -4315,6 +4364,22 @@ def mode_selftest():
         check(wellformed(rt) and "Успешных <b>45%</b> (5 из 11)" in rt and "<pre>" in rt and "мало для выводов" in rt
               and rt.count("<blockquote expandable>") == 2, "«Итоги»: %r" % rt[:200])
         check("Закрытых сделок пока нет" in results_text([], 1.8e9), "«Итоги» with no trade")
+        check(trend_of(mk(1, side="SHORT", rule=-1)) == 1 and trend_of(mk(1, side="LONG", rule=-1)) == -1
+              and trend_of(mk(1, side="SHORT", rule=1)) == -1 and trend_of(mk(1, rule=0)) == 0
+              and trend_of(mk(1)) is None, "the trend read with the trade's side")
+        rt2 = results_text([mk(30, side="SHORT", rule=-1) for _k in range(3)] +
+                           [mk(-20, side="LONG", rule=-1) for _k in range(2)], 1.8e9)
+        check(re.search(r"По тренду\s+3\s+100%", rt2) and re.search(r"Против тренда\s+2\s+0%", rt2)
+              and "ADV-3" not in rt2, "«Итоги» by the trend: shorts under a SHORT signal go with it: %r" % rt2[:300])
+        check(error_kind({"where": "rules XMRUSDT", "kind": "Refused",
+                          "error": "rules XMRUSDT: fapi.binance.com answered 400: -1121 Invalid symbol."})
+              == "rules HTTP 400 -1121"
+              and error_kind({"where": "edit", "error": "edit: api.telegram.org answered 400: Bad Request"})
+              == "edit HTTP 400"
+              and error_kind({"where": "send tg", "kind": "ValueError", "error": "send tg: XMRUSDT 1650"})
+              == "send ValueError"
+              and error_kind({"where": "XMRUSDT", "kind": "no kind!", "error": "x"}) == "other other",
+              "an error named by its kind alone - no symbol, price or text")
         ords = parse_orders([{"algoStatus": "NEW", "orderType": "STOP_MARKET", "symbol": "XMRUSDT", "side": "SELL",
                               "positionSide": "BOTH", "triggerPrice": "300"},
                              {"algoStatus": "NEW", "orderType": "TAKE_PROFIT_MARKET", "symbol": "XMRUSDT", "side": "SELL",
@@ -4338,7 +4403,6 @@ def mode_selftest():
         rs = rule_state(adv, cs, 1.8e9)
         check(len(cs) == 250 and rs is not None and rs[0] in (-1, 0, 1) and -4 <= rs[1] <= 4 and rs[2] == 1 and rs[3] > 0,
               "ADV-3's state by its own functions, the open candle left out: %r" % (rs,))
-        check(rule_line((1, 3, 1), "SHORT") == "🧭 ADV-3: LONG (+3) — против правила · 1/5", "ADV-3's line")
         check(start_note({}, "c1", 1000.0, 2, True) == ("🛡 <b>Сторож обновлён</b> · версия 3 · 2 позиции · ключ только "
                                                          "чтение ✓", True)
               and start_note({"code": "c1", "stopped_at": utc(970.0), "at": utc(965.0)}, "c1", 1000.0, 2, True) is None
@@ -4356,6 +4420,12 @@ def mode_selftest():
               and dm[0].startswith("📋 <b>Детали</b>"), "«Детали» split into whole cards: %d messages" % len(dm))
         db = details_buttons([dict(yp, liq=1640.0)], {"YFIUSDT": 0.01}, 5.0)
         check(db[0][0]["copy_text"]["text"].isdigit() and db[-1][0]["callback_data"] == "det:r", "«Детали»' buttons")
+        pcard = position_card(yp, 0.01, (5.0, 3.0, 1.5), 5.0, 1.8e9, None, [], (1, 3, 1), 4.0)
+        ncard = new_card(yp, 0.01, (5.0, 3.0, 1.5), 1.8e9, (1, 3, 1), 4.0, {"balance": 1e4, "free": 5e3}, None, None,
+                         True)[0]
+        check(not any("ADV-3" in x or "🧭" in x for x in (pcard, ncard, close_card(SAMPLE_TRADE, (3, 2))[0]))
+              and "дневной ход 4" in pcard and "дневной ход 4" in ncard,
+              "no ADV-3 label on a position's card, its new card or a closed trade's; the coin's daily move named")
         v3texts = dm + [results_text(rec, 1.8e9), new_card(yp, 0.01, (5.0, 3.0, 1.5), 1.8e9, (1, 3, 1), 4.0,
                                                            {"balance": 1e4, "free": 5e3}, stp, tpp, True)[0],
                         change_card(yp, "add", {"last_add_down": True}, 25, 30, 1646.5, 1630.0),
@@ -4490,6 +4560,8 @@ def mode_selftest():
                          "time": int((past + 7200) * 1000), "tranId": 7}]
         fn3.incomes += [{"symbol": "SOLUSDT", "incomeType": "REALIZED_PNL", "income": "820", "asset": "USDT",
                          "time": int(t_close * 1000), "tranId": 8}]
+        fn3.incomes += [{"symbol": "DEADUSDT", "incomeType": "REALIZED_PNL", "income": "5", "asset": "USDT",
+                         "time": int((past + 3600) * 1000), "tranId": 9}]
         fn3.force.append({"orderId": 501, "symbol": "LINKUSDT", "time": int((past + 7200) * 1000)})
         g3.history_done, g3.hist_job = None, None
         for _k in range(80):
@@ -4503,6 +4575,25 @@ def mode_selftest():
         rows3 = [json.loads(x) for x in open(os.path.join(var3, "trades.jsonl"), encoding="utf-8")]
         check(sum(1 for r in rows3 if r["sym"] == "SOLUSDT") == 2 and not any(h["sym"] == "SOLUSDT" for h in hist),
               "the history writes no trade the record holds already")
+        jl3 = [json.loads(x) for f in sorted(os.listdir(os.path.join(var3, "journal")))
+               for x in open(os.path.join(var3, "journal", f), encoding="utf-8")]
+        check(g3.history_skipped == 1 and sum(1 for j in jl3 if j.get("ev") == "history" and j.get("stage") == "skip"
+                                              and j.get("step") == "fills") == 1,
+              "a coin Binance refuses, passed over after %d passes; the history ends" % HIST_TRIES)
+        import contextlib
+        import io
+        buf3 = io.StringIO()
+        with contextlib.redirect_stdout(buf3):
+            rc3 = mode_status(var3)
+        so3 = buf3.getvalue()
+        check(rc3 == 0 and "errors in the last two by kind: " in so3 and "history HTTP 400 -1121 x" in so3
+              and "DEADUSDT" not in so3 and "history_skipped 1" in so3, "status: the errors by kind: %r" % so3[-400:])
+        g3.save_state()
+        g3.results()
+        res3 = [m["text"] for m in g3.outbox if m.get("to") == "tg"]
+        check(json.load(open(os.path.join(var3, "state.json"), encoding="utf-8"))["history_skipped"] == 1
+              and any("Монет, которые Binance уже не отдаёт за 3 месяца: 1" in x for x in res3),
+              "the coins not read, kept and told in «Итоги»")
         # the morning at 10:00 in Batumi, once
         n_tg = len(fn3.tg_sent)
         clock3[0] = 1796364000.0 - 10          # 05:59:50 UTC, 09:59:50 in Batumi
