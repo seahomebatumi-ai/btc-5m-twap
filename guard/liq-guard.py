@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""liq-guard.py - the liquidation guard, its second version (TZ-55, CANON PART VII): the Boss's Binance USD-M futures
-positions read every five seconds through a key that can read and nothing else. For each position, two things:
+"""liq-guard.py - the liquidation guard, its third version (TZ-66; TZ-55's second, CANON PART VII): the Boss's Binance
+USD-M futures positions read every five seconds through a key that can read and nothing else. Since TZ-66 each position
+is followed from its opening to its close - told when opened, added to, cut or given margin, and closed with its result
+after fees and funding, read from Binance's own fills - into a record with three months of history, «Итоги»; «Детали»
+shows every position as a card whose quote opens; the margin to the target stays in every alarm's preview, beside a
+button that copies it; «Сторож активен» comes at 10:00 in Batumi; a pinned panel keeps the state in view. For each position, two things:
 its distance from the mark price to the liquidation price, held against his three stages - a loud notice, Pushover's
 emergency alarm, a last alarm - each with the margin that moves the liquidation price to his target; and its gain from
 the entry price - told from his threshold on, at each new record, and when the price gives back a third and a half of
@@ -26,6 +30,8 @@ Modes:
 Exits: 0 done; 1 a failed assert or a BLOCK; 2 refused - a key that can do more than read, or a credential missing or
 malformed - which the unit does not restart; 4 a reading's FAIL. Never printed by any mode: a key, secret, token,
 user key, ping address, chat id, address of this host, or any figure of a position."""
+import ast
+import bisect
 import datetime as dt
 import getpass
 import hashlib
@@ -42,6 +48,7 @@ import ssl
 import sys
 import threading
 import time
+import types
 import urllib.parse
 
 if not __debug__:
@@ -87,9 +94,27 @@ TG_PER_PASS = 5              # Telegram messages sent in one pass; the rest wait
 COOLDOWN_S = 15              # a host that failed at the network is not tried again for this long
 HEARTBEAT_UTC = (19, 0)       # 23:00 in Batumi
 LOCAL = dt.timezone(dt.timedelta(hours=4))     # Batumi: UTC+4, no daylight saving
+VERSION = 3
+MORNING_LOCAL = (10, 0)       # «Сторож активен» at 10:00 in Batumi - the Boss's hour (TZ-66)
+CLEAN_GAP_S = 120             # a start this soon after a clean stop of the same code says nothing in the chat
+ORDERS_S = 60                 # stop and limit orders read this often while a position is open: weight 40 + 40 a minute
+ACCOUNT_S = 30                # the account's totals kept this long for a view
+PANEL_S = 60                  # the pinned panel edited at most this often
+NEW_LIVE_S = 600              # a new position's card kept live this long: a stop placed after it is shown
+SETTLE_EVERY_S, SETTLE_GIVEUP_S = 10, 3600   # a closed trade's fills read again until they account for it
+HIST_DAYS = 89                # the history reaches this far back: Binance keeps three months of fills and income
+WEEK_MS = 7 * 86400 * 1000    # userTrades' and forceOrders' longest window
+QTY_EPS = 1e-9
+ADD_REL = 0.01                # a size up by 1% is an add, down by 1% a partial close
+WALLET_REL, WALLET_MIN = 0.005, 1.0   # an isolated wallet up this share and this many USDT, its size unchanged: margin
+STATS_MIN, FACT_MIN = 30, 5   # below 30 trades «мало для выводов»; a fact compares groups of 5 trades at least
+KLINES_N = 250                # daily candles a coin: ADV-3's 112 days and N's 20 behind the oldest entry of the history
+ADV3 = ("adv3.py", "81ef0112d3fe4b86566e51a51aab924d9776ff37a927e65982ecb0bb7c1f34e1")
+EFFECT_WIN = "5046509860389126442"   # 🎉, Telegram's message effect in private chats; once refused, never sent again
 FIND_CHAT_S = 1800
-PROVE_GATES = ("G-CRED", "G-TIME", "G-KEY", "G-POS", "G-BRACKET", "G-PUSH", "G-TG", "G-SEE", "G-LOOK", "G-ALARM",
-               "G-HC")
+PROVE_GATES = ("G-CRED", "G-TIME", "G-KEY", "G-POS", "G-BRACKET", "G-ACCOUNT", "G-ORDERS", "G-HIST", "G-PUSH", "G-TG",
+               "G-SEE", "G-LOOK", "G-ALARM", "G-HC")
+PROVE_POLL_S = 5             # the prove's short polls while it waits: the positions watched between them (item 198)
 SEE_WAIT_S = 900             # each of the Boss's answers at prove
 LONG_POLL_S = 25             # Telegram's long poll in find-chat and prove; their sockets wait 40 s
 YES, NO = ("да", "yes", "совпадает"), ("нет", "no", "не совпадает")
@@ -103,7 +128,8 @@ STAGE = {1: ("⚠️", "Ликвидация близко"), 2: ("🚨", "Тре
 LABEL = {"binance-key": "ключ Binance", "binance-secret": "секрет Binance", "pushover-user": "User Key Pushover",
          "pushover-token": "токен Pushover", "tg-token": "токен бота", "hc-url": "адрес пинга",
          "pushover-long": "токен «Сторож LONG»", "pushover-short": "токен «Сторож SHORT»"}
-KEYBOARD = {"keyboard": [[{"text": "Статус"}, {"text": "Тест"}], [{"text": "Настройки"}, {"text": "Помощь"}]],
+KEYBOARD = {"keyboard": [[{"text": "Статус"}, {"text": "Детали"}], [{"text": "Итоги"}, {"text": "Настройки"}],
+                         [{"text": "Тест"}, {"text": "Помощь"}]],
             "resize_keyboard": True, "is_persistent": True}
 IPV4 = re.compile(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b")
 CREDENTIALS = (   # name, form, required, the Boss's prompt
@@ -357,6 +383,67 @@ class Binance:
     def restrictions(self):
         return self.signed(SAPI, "/sapi/v1/account/apiRestrictions")
 
+    # -- the third version's reads (TZ-66): each a GET, signed but klines and a price ---------------------------------
+    def account(self):
+        return self.signed(FAPI, "/fapi/v3/account")
+
+    def algo_orders(self):
+        return self.signed(FAPI, "/fapi/v1/openAlgoOrders")
+
+    def open_orders(self):
+        return self.signed(FAPI, "/fapi/v1/openOrders")
+
+    def user_trades(self, symbol, start_ms, end_ms):
+        """Every fill of `symbol` in [start_ms, end_ms], a window of at most seven days, 1,000 a page; a full page is
+        followed from its last fill's instant, its rows deduplicated by id."""
+        assert 0 < end_ms - start_ms <= WEEK_MS, "a userTrades window over seven days"
+        rows, seen, t = [], set(), start_ms
+        for _k in range(20):
+            page = self.signed(FAPI, "/fapi/v1/userTrades", [("symbol", symbol), ("startTime", t), ("endTime", end_ms),
+                                                             ("limit", 1000)])
+            assert isinstance(page, list), "userTrades: not a list"
+            new = [r for r in page if isinstance(r, dict) and r.get("id") not in seen]
+            seen.update(r.get("id") for r in new)
+            rows += new
+            if len(page) < 1000 or not new:
+                return rows
+            t = max(r.get("time", t) for r in new)
+        raise AssertionError("userTrades: more than 20 pages in one window")
+
+    def income(self, start_ms, end_ms, kind=None, symbol=None):
+        """Income rows in [start_ms, end_ms] of one kind and symbol where named, 1,000 a page, followed from the last
+        row's instant and deduplicated by kind and transaction id."""
+        rows, seen, t = [], set(), start_ms
+        for _k in range(50):
+            params = [("startTime", t), ("endTime", end_ms), ("limit", 1000)]
+            params += [("incomeType", kind)] if kind else []
+            params += [("symbol", symbol)] if symbol else []
+            page = self.signed(FAPI, "/fapi/v1/income", params)
+            assert isinstance(page, list), "income: not a list"
+            new = [r for r in page if isinstance(r, dict) and (r.get("incomeType"), r.get("tranId")) not in seen]
+            seen.update((r.get("incomeType"), r.get("tranId")) for r in new)
+            rows += new
+            if len(page) < 1000 or not new:
+                return rows
+            t = max(r.get("time", t) for r in new)
+        raise AssertionError("income: more than 50 pages")
+
+    def force_orders(self, start_ms, end_ms, symbol=None):
+        """The account's liquidation orders in a window of at most seven days."""
+        assert 0 < end_ms - start_ms <= WEEK_MS, "a forceOrders window over seven days"
+        params = [("startTime", start_ms), ("endTime", end_ms), ("limit", 100)] + ([("symbol", symbol)] if symbol else [])
+        doc = self.signed(FAPI, "/fapi/v1/forceOrders", params)
+        assert isinstance(doc, list), "forceOrders: not a list"
+        return doc
+
+    def klines(self, symbol):
+        return self._get(FAPI, "/fapi/v1/klines?" + urllib.parse.urlencode([("symbol", symbol), ("interval", "1d"),
+                                                                          ("limit", KLINES_N)]))
+
+    def ticker(self, symbol):
+        doc = self._get(FAPI, "/fapi/v1/ticker/price?" + urllib.parse.urlencode([("symbol", symbol)]))
+        return num(doc.get("price")) if isinstance(doc, dict) else None
+
 
 class Pushover:
     def __init__(self, net, token, user):
@@ -413,11 +500,18 @@ class Telegram:
             raise Refused(TG, status, doc.get("description") if isinstance(doc, dict) else "%d bytes" % len(data))
         return doc["result"]
 
-    def send(self, chat, text, quiet=False, buttons=None):
-        """A message in HTML; with `buttons`, an inline keyboard of them, else the chat's own keyboard."""
-        return self.call("sendMessage", chat_id=int(chat), text=text[:4000], parse_mode="HTML",
-                         disable_notification=bool(quiet), link_preview_options={"is_disabled": True},
-                         reply_markup={"inline_keyboard": buttons} if buttons else KEYBOARD)
+    def send(self, chat, text, quiet=False, buttons=None, effect=None):
+        """A message in HTML; with `buttons`, an inline keyboard of them, else the chat's own keyboard; with `effect`,
+        Telegram's animated effect of that id."""
+        params = dict(chat_id=int(chat), text=text[:4000], parse_mode="HTML", disable_notification=bool(quiet),
+                      link_preview_options={"is_disabled": True},
+                      reply_markup={"inline_keyboard": buttons} if buttons else KEYBOARD)
+        if effect:
+            params["message_effect_id"] = str(effect)
+        return self.call("sendMessage", **params)
+
+    def pin(self, chat, message_id):
+        return self.call("pinChatMessage", chat_id=int(chat), message_id=int(message_id), disable_notification=True)
 
     def edit(self, chat, message_id, text, buttons=None):
         """A message of the bot's edited in place - no notification; a text unchanged is no fault."""
@@ -430,7 +524,10 @@ class Telegram:
         except Refused as e:
             if "not modified" in str(e.words):
                 return None
-            raise
+            if not buttons or plain_buttons(buttons) == buttons:
+                raise
+            params["reply_markup"] = {"inline_keyboard": plain_buttons(buttons) or []}
+            return self.call("editMessageText", **params)
 
     def answer(self, callback_id, text):
         return self.call("answerCallbackQuery", callback_query_id=str(callback_id), text=text[:200])
@@ -471,7 +568,8 @@ def num(x):
 def parse_positions(doc):
     """The open positions of positionRisk's reply, v3 or v2: symbol, side, quantity, mark, liquidation price,
     notional, isolated or not; the entry price, the unrealized profit and the leverage - v2's own field, or v3's
-    notional over its position's initial margin. Pure."""
+    notional over its position's initial margin; since TZ-66 the break-even price, the isolated wallet, the initial
+    margin, the position side as the book names it and the signed size. Pure."""
     assert isinstance(doc, list), "positionRisk: not a list"
     found = []
     for e in doc:
@@ -491,7 +589,10 @@ def parse_positions(doc):
                       "mark": mark, "liq": num(e.get("liquidationPrice")), "notional": notional,
                       "isolated": (num(e.get("isolatedWallet")) or 0.0) > 0 or e.get("marginType") == "isolated",
                       "entry": entry if entry and entry > 0 else None, "upnl": num(e.get("unRealizedProfit")),
-                      "lev": max(1, int(round(lev))) if lev and lev > 0 else None})
+                      "lev": max(1, int(round(lev))) if lev and lev > 0 else None,
+                      "be": num(e.get("breakEvenPrice")) or None, "wallet": num(e.get("isolatedWallet")) or None,
+                      "im": pim or num(e.get("initialMargin")) or None, "ps": ps if ps in ("LONG", "SHORT") else "BOTH",
+                      "amt": amt})
     return found
 
 
@@ -658,7 +759,9 @@ def parse_command(text):
     w = words[0].lstrip("/").split("@")[0]
     names = {"статус": "status", "status": "status", "тест": "test", "test": "test", "пороги": "thresholds",
              "thresholds": "thresholds", "помощь": "help", "help": "help", "start": "help", "настройки": "settings",
-             "settings": "settings", "цель": "target", "target": "target", "прибыль": "profit", "profit": "profit"}
+             "settings": "settings", "цель": "target", "target": "target", "прибыль": "profit", "profit": "profit",
+             "детали": "details", "details": "details", "итоги": "results", "results": "results", "панель": "panel",
+             "panel": "panel"}
     return names.get(w), words[1:]
 
 
@@ -773,10 +876,6 @@ def pre(rows):
     return "<pre>" + "\n".join(esc(k.ljust(w) + v) for k, v in rows) + "</pre>"
 
 
-def link_row(p):
-    return [{"text": "📲 Открыть %s в Binance" % coin(p["symbol"]), "url": BINANCE_URL % p["symbol"]}]
-
-
 def hint(p, mmr, target):
     """(USDT to add, rounded up, approximate or not), or None where the liquidation price is at the target or beyond
     it. Pure."""
@@ -800,23 +899,25 @@ def hint_html(p, mmr, target):
 def liq_card(p, mmr, target, th, lvl, state, trend=None, until=None):
     """(text, buttons) of a position's liquidation card. `state`: "ring" - its stage's call is out; "engaged" - he is at
     work, its calls silent until `until`; "added" - margin added and the danger over; "eased" - the danger over by
-    itself; "closed" - the position closed. `trend` is (distance then, minutes ago) or None. Pure."""
+    itself; "closed" - the position closed. `trend` is (distance then, minutes ago) or None. Since TZ-66 the margin to
+    the target is the fourth line - inside the notification's preview - and stays in every state but "closed" while
+    the liquidation price is short of the target, with a button that copies the sum; no button opens Binance. Pure."""
     d = distance_pct(p)
     em, name = STAGE[lvl]
-    lines = [head(p), "%s <b>%s — ступень %d из 3</b>" % (em, name, lvl), ""]
+    lines = [head(p), "%s <b>%s — ступень %d из 3</b>" % (em, name, lvl)]
     tr = ""
     if trend is not None and d is not None:
         tr = " %s <i>%d мин назад %s</i>" % (arrow(d, trend[0]), trend[1], pct(trend[0]))
     lines.append("До ликвидации <b>%s</b>%s" % (pct(d), tr))
+    h = hint_html(p, mmr, target) if state != "closed" else None
+    if h:
+        lines.append(h)
     rows = [("Цена", price(p["mark"])), ("Ликвидация", price(p["liq"]))]
     if p.get("entry"):
         rows.append(("Вход", price(p["entry"])))
     if p.get("upnl") is not None:
         rows.append(("PnL", money(p["upnl"])))
     lines.append(pre(rows))
-    h = hint_html(p, mmr, target) if state in ("ring", "engaged") else None
-    if h:
-        lines.append("<blockquote>%s</blockquote>" % h)
     c = esc(coin(p["symbol"]))
     if state == "ring" and lvl == 1:
         lines.append("🔔 Следующая ступень — %s до ликвидации: звонок, пока не подтвердишь." % pct0(th[1]))
@@ -831,10 +932,15 @@ def liq_card(p, mmr, target, th, lvl, state, trend=None, until=None):
         lines.append("✅ Опасность миновала — до ликвидации %s." % pct(d))
     else:
         lines.append("Позиция закрыта.")
-    buttons = None if state == "closed" else [link_row(p)]
+    buttons = []
+    hh = hint(p, mmr, target) if state != "closed" else None
+    if hh:
+        buttons.append([{"text": "📋 Скопировать %s USDT" % ru(hh[0], 0), "copy_text": {"text": "%d" % hh[0]},
+                         "style": "success"}])
     if state == "ring":
-        buttons.append([{"text": "✋ Я в деле — тише %d мин" % (ENGAGE_S // 60), "callback_data": "eng:" + p["key"]}])
-    return "\n".join(lines), buttons
+        buttons.append([{"text": "✋ Я в деле — тише %d мин" % (ENGAGE_S // 60), "callback_data": "eng:" + p["key"],
+                         "style": "primary"}])
+    return "\n".join(lines), buttons or None
 
 
 def liq_push(p, mmr, target, lvl, kind="stage"):
@@ -874,7 +980,7 @@ def record_card(p, ev, trend=None):
         lines.append("Прибыль %s <i>%d мин назад %s</i>" % (arrow(ev["gain"], trend[0]), trend[1], spct(trend[0])))
     lines.append("<blockquote>🎯 Следующий рекорд — на <b>%s</b>. Отдаст цена треть прибыли от пика — сообщу."
                  "</blockquote>" % spct(ev["next"]))
-    return "\n".join(lines), [link_row(p)]
+    return "\n".join(lines), None
 
 
 def record_push(p, ev):
@@ -900,7 +1006,7 @@ def pullback_card(p, ev, m):
             ("Цена", price(p["mark"]))]
     if p.get("upnl") is not None:
         rows.append(("PnL", money(p["upnl"])))
-    return "\n".join([head(p), title, "", pre(rows), "<blockquote>%s</blockquote>" % note]), [link_row(p)]
+    return "\n".join([head(p), title, "", pre(rows), "<blockquote>%s</blockquote>" % note]), None
 
 
 def pullback_push(p, ev, m):
@@ -948,11 +1054,12 @@ def status_card(positions, mmrs, th, target, profit_from, now, last_ok, blind, k
     return "\n".join(lines)
 
 
-def settings_card(th, target, profit_from):
+def settings_card(th, target, profit_from, panel_on=True):
     return ("⚙️ <b>Настройки сторожа</b>\n" + pre([
         ("Ступени ликвидации", "%s · %s · %s" % (ru(th[0], 1), ru(th[1], 1), pct0(th[2]))),
-        ("Цель маржи", pct0(target)), ("Прибыль от", ("+" + pct0(profit_from)) if profit_from else "выкл")]) +
-        "\nИзменить: «Пороги 4 2,5 1,5» · «Цель 5» · «Прибыль 7» (0 — выключить)")
+        ("Цель маржи", pct0(target)), ("Прибыль от", ("+" + pct0(profit_from)) if profit_from else "выкл"),
+        ("Панель сверху", "вкл" if panel_on else "выкл"), ("Утренний отчёт", "10:00")]) +
+        "\nИзменить: «Пороги 4 2,5 1,5» · «Цель 5» · «Прибыль 7» (0 — выключить) · «Панель выкл»")
 
 
 def help_card(th, target, profit_from):
@@ -966,9 +1073,37 @@ def help_card(th, target, profit_from):
             "меньше %s и маржа не добавлена %d мин — один звонок.\n\n"
             "💰 <b>Прибыль</b> — от %s от входа: каждый новый рекорд (+3 пункта, дальше +25%%), откат от пика на треть "
             "и на половину прибыли.\n\n"
-            "🟢 лонг · 🔴 шорт — цвет в начале каждого сигнала.\nКнопки внизу: Статус · Тест · Настройки · Помощь." % (
+            "📋 <b>Детали</b> — карточка каждой позиции; стрелка ⌄ раскрывает всё: цены, маржу, стоп и тейк, сколько "
+            "маржи до цели (кнопка копирует сумму), лучшую и худшую цену, правило ADV-3.\n"
+            "🆕 Новая позиция, добор, частичное закрытие, маржа — сторож пишет сам; закрытая сделка — с итогом после "
+            "комиссий и фандинга.\n"
+            "📊 <b>Итоги</b> — успешных сделок, чистый результат, лонги и шорты, по правилу и против; что видно по "
+            "цифрам. История — за 3 месяца из Binance.\n"
+            "🛡 В 10:00 — «Сторож активен»; сверху чата — живая панель.\n\n"
+            "🟢 лонг · 🔴 шорт — цвет в начале каждого сигнала.\nКнопки внизу: Статус · Детали · Итоги · Настройки · "
+            "Тест · Помощь." % (
                 pct0(th[0]), pct0(th[1]), pct0(th[2]), pct0(target), ENGAGE_S // 60, pct0(last_line(th)),
                 LAST_QUIET_S // 60, ("+" + pct0(profit_from)) if profit_from else "— выключено"))
+
+
+def start_note(prev, code, t, n, key_ok):
+    """What a start says in the chat - (text, quiet) or None: nothing after a clean stop of the same code within
+    CLEAN_GAP_S - needrestart's restart among them, the mornings' «Сторож запущен» (TZ-66); «обновлён» where the code
+    changed; «перезапущен» after a stop that was not clean, loud where the positions went unwatched five minutes. Pure."""
+    def when(s):
+        try:
+            return dt.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+        except (TypeError, ValueError):
+            return None
+    key = "только чтение ✓" if key_ok else "ещё не проверен"
+    if prev.get("code") != code:
+        return "🛡 <b>Сторож обновлён</b> · версия %d · %s · ключ %s" % (VERSION, npos(n), key), True
+    stopped, last = when(prev.get("stopped_at")), when(prev.get("at"))
+    if stopped is not None and 0 <= t - stopped <= CLEAN_GAP_S:
+        return None
+    gap = t - last if last is not None else None
+    return ("⚠️ <b>Сторож перезапущен</b>%s · %s · ключ %s" % (
+        " — не смотрел %s" % dur(gap) if gap is not None else "", npos(n), key), gap is not None and gap < 300)
 
 
 def private_starts(updates):
@@ -985,10 +1120,711 @@ def private_starts(updates):
     return sorted(chats)
 
 
+# ---- the third version: trades, details, results - pure functions (TZ-66) ------------------------------------------
+
+def plural(n, one, few, many):
+    """Russian agreement of a count: 1 позиция, 2 позиции, 5 позиций. Pure."""
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    return few if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else many
+
+
+def npos(n):
+    return "позиций нет" if n == 0 else "%d %s" % (n, plural(n, "позиция", "позиции", "позиций"))
+
+
+def ntrades(n):
+    return "%d %s" % (n, plural(n, "сделка", "сделки", "сделок"))
+
+
+def dur(s):
+    """A span in words: 45 мин, 5 ч 10 мин, 2 д 5 ч. Pure."""
+    s = max(0, int(s))
+    d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
+    if d:
+        return "%d д %d ч" % (d, h) if h else "%d д" % d
+    if h:
+        return "%d ч %d мин" % (h, m) if m else "%d ч" % h
+    return "%d мин" % max(1, m)
+
+
+def ddmm(t):
+    return dt.datetime.fromtimestamp(t, LOCAL).strftime("%d.%m")
+
+
+def roundm(x):
+    """A sum of USDT rounded for a view, without a sign when it is zero. Pure."""
+    return ru(x, 0) if abs(x) >= 0.5 else "0"
+
+
+def sm(x):
+    """A signed sum for a table: +1 240 or −162. Pure."""
+    return ("+" if x >= 0.5 else "") + ru(x, 0)
+
+
+def risk_mark(d, th, r=None):
+    """(emoji, stage) of a distance to liquidation: ⚠️ 🚨 🆘 at the stages; beyond the first, 🟡 where it is less than
+    one ordinary day of the coin (`r` < 1), else ✅; ♾ none. Pure."""
+    if d is None:
+        return "♾", 0
+    lvl = crossed(d, th)
+    if lvl == 0 and r is not None and r < 1:
+        return "🟡", 0
+    return ("✅", "⚠️", "🚨", "🆘")[lvl], lvl
+
+
+def days_of_range(d, n_pct):
+    """The distance to liquidation in the coin's ordinary days: `d` over N, ADV-3's mean true range of 20 days as a
+    percent of the price; None where either is missing. Pure."""
+    if d is None or not n_pct or n_pct <= 0:
+        return None
+    return d / n_pct
+
+
+def wallet_of(p):
+    """The margin a position holds: its isolated wallet, or for a cross position its initial margin. Pure."""
+    if p.get("isolated") and p.get("wallet"):
+        return p["wallet"]
+    return p.get("im")
+
+
+def order_view(orders, p):
+    """(the nearest stop, the nearest take-profit) of a position among its open orders - each (kind, trigger price,
+    percent from the mark) or None. A stop closes on the losing side, a take-profit on the winning; an order of the
+    other side or of another position side is not the position's. Pure."""
+    close_side = "SELL" if p["side"] == "LONG" else "BUY"
+    stops, tps = [], []
+    for o in orders or []:
+        if o.get("symbol") != p["symbol"] or o.get("side") != close_side:
+            continue
+        if o.get("positionSide") not in ("BOTH", p["side"], None):
+            continue
+        kind, px = o.get("kind"), o.get("price")
+        if kind == "trail":
+            stops.append(("trail", px, o.get("rate")))
+            continue
+        if not px or not p.get("mark"):
+            continue
+        rel = 100.0 * (px / p["mark"] - 1.0)
+        losing = rel < 0 if p["side"] == "LONG" else rel > 0
+        if kind == "stop" or (kind == "limit" and losing):
+            stops.append((kind, px, rel))
+        elif kind in ("take", "limit"):
+            tps.append((kind, px, rel))
+    near = lambda xs: min(xs, key=lambda x: abs(x[2]) if x[0] != "trail" else 0.0) if xs else None
+    return near(stops), near(tps)
+
+
+def parse_orders(algo, plain):
+    """Open stop and take-profit orders of every symbol from openAlgoOrders and openOrders: (symbol, side, position
+    side, kind - stop, take, trail or limit - trigger or limit price, callback rate), the reduce-only and close-position
+    ones alone among plain limits. Pure."""
+    out = []
+    for o in algo if isinstance(algo, list) else []:
+        if not isinstance(o, dict) or o.get("algoStatus") not in (None, "NEW"):
+            continue
+        t = o.get("orderType") or o.get("type") or ""
+        kind = "trail" if t.startswith("TRAILING") else "stop" if t.startswith("STOP") else \
+            "take" if t.startswith("TAKE") else None
+        if kind:
+            out.append({"symbol": o.get("symbol"), "side": o.get("side"), "positionSide": o.get("positionSide"),
+                        "kind": kind, "price": num(o.get("triggerPrice")) or num(o.get("activatePrice")),
+                        "rate": num(o.get("callbackRate") or o.get("priceRate"))})
+    for o in plain if isinstance(plain, list) else []:
+        if not isinstance(o, dict) or o.get("type") != "LIMIT":
+            continue
+        if not (o.get("reduceOnly") is True or o.get("closePosition") is True or o.get("positionSide") in
+                ("LONG", "SHORT")):
+            continue
+        out.append({"symbol": o.get("symbol"), "side": o.get("side"), "positionSide": o.get("positionSide"),
+                    "kind": "limit", "price": num(o.get("price")), "rate": None})
+    return out
+
+
+def orders_line(stop, tp, liq, side):
+    """🛑 and 🎯 of a position in one line; a stop beyond the liquidation price is flagged - liquidation comes first.
+    Pure."""
+    if stop is None:
+        s = "🛑 Стоп: <b>нет</b>"
+    elif stop[0] == "trail":
+        s = "🛑 Трейлинг-стоп%s" % (" %s%%" % ru(stop[2], 1) if stop[2] else "")
+    else:
+        s = "🛑 Стоп %s (%s)" % (price(stop[1]), spct(stop[2]))
+        if liq and ((side == "LONG" and stop[1] <= liq) or (side == "SHORT" and stop[1] >= liq)):
+            s += " ⚠️ за ликвидацией"
+    t = "🎯 тейк: нет" if tp is None else "🎯 тейк %s (%s)" % (price(tp[1]), spct(tp[2]))
+    return s + " · " + t
+
+
+def rule_line(rule, side):
+    """ADV-3's state for the coin at the last daily close - the frozen rule's signal and its sum of four signs - and
+    whether the position goes with it; the advisor's rating beside it. Pure."""
+    if not rule:
+        return None
+    sig, total, rung = rule
+    name = {1: "LONG", -1: "SHORT", 0: "вне рынка"}[sig]
+    want = 1 if side == "LONG" else -1
+    how = "по правилу" if sig == want else "против правила" if sig == -want else "правило вне рынка"
+    return "🧭 ADV-3: %s (%s) — %s · %d/5" % (name, ("+" if total > 0 else "") + ru(total, 0), how, rung)
+
+
+def plain_buttons(buttons):
+    """`buttons` as the second version sent them - no colour, no copy button - for a Telegram that refuses the newer
+    kinds: an alarm's card never waits on a decoration. Pure."""
+    rows = [[{k: v for k, v in b.items() if k != "style"} for b in row if "copy_text" not in b] for row in buttons or []]
+    return [r for r in rows if r] or None
+
+
+def head3(p, extra=""):
+    """A third-version card's first line: the side's colour, the coin, the side, the leverage, the margin type. Pure."""
+    return "%s <b>%s · %s%s</b>%s%s" % (DOT[p["side"]], esc(coin(p["symbol"])), p["side"],
+                                        " ×%d" % p["lev"] if p.get("lev") else "",
+                                        " · изол." if p.get("isolated") else " · кросс", extra)
+
+
+def hint_short(p, mmr, target):
+    """«+96 USDT → ликв. 314,8» for the cards, or None. Pure."""
+    h = hint(p, mmr, target)
+    if h is None:
+        return None
+    return "%s<b>+%s</b> → ликв. %s" % ("≈ " if h[1] else "", usdt(h[0]), price(target_price(p, target)))
+
+
+def position_card(p, mmr, th, target, t, trade=None, orders=None, rule=None, n_pct=None):
+    """A position's card for «Детали»: three lines that read collapsed - its side and leverage, its distance to
+    liquidation and stage, its PnL - and the rest in an expandable quote. `trade` is its tracked memory, `orders` the
+    open orders, `rule` ADV-3's state, `n_pct` the coin's ordinary day. Pure."""
+    d = distance_pct(p)
+    r = days_of_range(d, n_pct)
+    em, lvl = risk_mark(d, th, r)
+    age = (" · " + dur(t - trade["t0"])) if trade and trade.get("t0") else ""
+    lines = [head3(p, age)]
+    if d is None:
+        lines.append("♾ Ликвидации нет")
+    else:
+        lines.append("%s До ликвидации <b>%s</b>%s%s" % (em, pct(d), " · ступень %d" % lvl if lvl else "",
+                                                       " · %s дн. хода" % ru(r, 1) if r is not None else ""))
+    g = gain_pct(p["side"], p["entry"], p["mark"]) if p.get("entry") and p.get("mark") else None
+    roe = roe_pct(p)
+    if p.get("upnl") is not None:
+        lines.append("%s PnL <b>%s</b>%s%s" % ("📈" if p["upnl"] >= 0 else "📉", money(p["upnl"]),
+                                              " · %s от входа" % spct(g) if g is not None else "",
+                                              " · ROE %s" % spct(roe) if roe is not None else ""))
+    q = ["💵 Цена %s · вход %s%s" % (price(p["mark"]), price(p.get("entry")),
+                                     " · б/у %s" % price(p["be"]) if p.get("be") else "")]
+    if p.get("liq"):
+        q.append("💀 Ликвидация %s" % price(p["liq"]))
+    w = wallet_of(p)
+    q.append("🛡 Маржа %s · объём %s" % (usdt(w) if w else "—", usdt(p["notional"])))
+    hs = hint_short(p, mmr, target)
+    if hs:
+        q.append("➕ До цели %s: %s" % (pct0(target), hs))
+    stop, tp = order_view(orders, p)
+    if orders is not None:
+        q.append(orders_line(stop, tp, p.get("liq"), p["side"]))
+    if trade and trade.get("best") and p.get("entry"):
+        q.append("↕️ Лучшая %s (%s) · худшая %s (%s)" % (
+            price(trade["best"]), spct(gain_pct(p["side"], p["entry"], trade["best"])), price(trade["worst"]),
+            spct(gain_pct(p["side"], p["entry"], trade["worst"]))))
+    if trade and trade.get("adds"):
+        q.append("➕ Доборов %d%s" % (trade["adds"], " · в минус %d" % trade["adds_down"] if trade.get("adds_down")
+                                         else ""))
+    rl = rule_line(rule, p["side"])
+    if rl:
+        q.append(rl)
+    lines.append("<blockquote expandable>%s</blockquote>" % "\n".join(q))
+    return "\n".join(lines)
+
+
+def details_head(n, t, account, upnl):
+    """The first lines of «Детали»: the count, the account's balance and what is free, the open positions' PnL.
+    Pure."""
+    lines = ["📋 <b>Детали</b> · %s · %s" % (hm(t), npos(n))]
+    if account:
+        lines.append("💼 Баланс %s · свободно %s" % (usdt(account["balance"]), usdt(account["free"])))
+    if n:
+        lines.append("%s PnL открытых <b>%s</b>" % ("📈" if upnl >= 0 else "📉", money(upnl)))
+    return "\n".join(lines)
+
+
+def details_messages(positions, mmrs, th, target, t, trades=None, orders=None, rules=None, ranges=None,
+                     account=None, limit=3900):
+    """«Детали» as messages within Telegram's limit: the head, then one card a position, nearest the liquidation first,
+    a message holding as many whole cards as fit. Pure."""
+    trades, rules, ranges = trades or {}, rules or {}, ranges or {}
+    ps = sorted(positions, key=lambda q: (distance_pct(q) is None, distance_pct(q) or 0.0))
+    upnl = sum(p["upnl"] or 0.0 for p in ps)
+    msgs = [details_head(len(ps), t, account, upnl)]
+    if not ps:
+        msgs[0] += "\nОткрытых позиций нет."
+    for p in ps:
+        c = position_card(p, mmrs.get(p["symbol"]), th, target, t, trades.get(p["key"]), orders,
+                          rules.get(p["symbol"]), ranges.get(p["symbol"]))
+        if len(msgs[-1]) + 2 + len(c) > limit:
+            msgs.append(c)
+        else:
+            msgs[-1] += "\n\n" + c
+    return msgs
+
+
+def details_buttons(positions, mmrs, target):
+    """The last «Детали» message's buttons: a copy button of the margin to the target for each position short of it,
+    the nearest three, and «Обновить». Pure."""
+    rows = []
+    for p in sorted(positions, key=lambda q: (distance_pct(q) is None, distance_pct(q) or 0.0))[:3]:
+        h = hint(p, mmrs.get(p["symbol"]), target)
+        if h:
+            rows.append([{"text": "📋 %s +%s USDT" % (coin(p["symbol"]), ru(h[0], 0)),
+                          "copy_text": {"text": "%d" % h[0]}, "style": "success"}])
+    rows.append([{"text": "🔄 Обновить", "callback_data": "det:r"}])
+    return rows
+
+
+def new_card(p, mmr, th, t, rule=None, n_pct=None, account=None, stop=None, tp=None, orders_known=False):
+    """(text, buttons) of a position opened: its entry, size and margin, its distance to liquidation, and in a quote
+    what it risks, its stop and ADV-3's state. Pure."""
+    d = distance_pct(p)
+    r = days_of_range(d, n_pct)
+    em, lvl = risk_mark(d, th, r)
+    w = wallet_of(p)
+    lines = ["🆕 " + head3(p), "Вход <b>%s</b> · объём %s%s" % (price(p.get("entry")), usdt(p["notional"]),
+                                                              " · маржа %s" % usdt(w) if w else "")]
+    if d is None:
+        lines.append("♾ Ликвидации нет")
+    else:
+        lines.append("%s До ликвидации <b>%s</b>%s" % (em, pct(d), " · %s дн. хода" % ru(r, 1) if r is not None
+                                                      else ""))
+    q = []
+    if p.get("liq"):
+        q.append("💀 Ликвидация %s" % price(p["liq"]))
+    if p.get("isolated") and w:
+        share = " (%s баланса)" % pct(100.0 * w / account["balance"]) if account and account.get("balance") else ""
+        q.append("⚖️ Под риском до ликвидации: %s%s" % (usdt(w), share))
+    elif not p.get("isolated"):
+        q.append("⚖️ Кросс-маржа: под риском весь баланс фьючерсов")
+    if orders_known:
+        q.append(orders_line(stop, tp, p.get("liq"), p["side"]))
+    rl = rule_line(rule, p["side"])
+    if rl:
+        q.append(rl)
+    q.append("<i>Карточка живая 10 мин: выставишь стоп — появится здесь.</i>")
+    lines.append("<blockquote expandable>%s</blockquote>" % "\n".join(q))
+    return "\n".join(lines), None
+
+
+def change_card(p, kind, trade, q0, q1, e0, e1, liq0=None, wallet0=None):
+    """A position changed - `kind` "add", "reduce" or "margin": one quiet card. Pure."""
+    c = esc(coin(p["symbol"]))
+    if kind == "add":
+        down = trade and trade.get("last_add_down")
+        title = "➕ <b>Добор %s</b>%s" % (c, " · в минус" if down else "")
+        body = "Объём %s → <b>%s</b> · вход %s → <b>%s</b>" % (ru(q0, 4).rstrip("0").rstrip(","),
+                                                                ru(q1, 4).rstrip("0").rstrip(","), price(e0), price(e1))
+    elif kind == "reduce":
+        title = "➖ <b>Частично закрыта %s</b>" % c
+        body = "Объём %s → <b>%s</b>%s" % (ru(q0, 4).rstrip("0").rstrip(","), ru(q1, 4).rstrip("0").rstrip(","),
+                                           " · зафиксировано ≈ %s" % money(trade["last_realized"])
+                                           if trade and trade.get("last_realized") is not None else "")
+    else:
+        title = "🛡 <b>Маржа %s</b>" % c
+        body = "%s%s" % ("%s → <b>%s</b>" % (usdt(wallet0), usdt(p.get("wallet") or 0.0)) if wallet0 else "",
+                         " · ликв. %s → <b>%s</b>" % (price(liq0), price(p.get("liq"))) if liq0 else "")
+    d = distance_pct(p)
+    tail = "До ликвидации <b>%s</b>" % pct(d) if d is not None else "Ликвидации нет"
+    return "\n".join(["%s %s" % (DOT[p["side"]], title), body, tail])
+
+
+def close_card(tr, total=None):
+    """(text, effect) of a trade closed: its result after fees and funding, its prices and time, and in a quote how it
+    went - the worst and best prices, the nearest liquidation, adds, margin, the stop and ADV-3 at the entry; 🎉 on a
+    gain. `total` is (trades, wins) of the record with it. Pure."""
+    net = tr["net"]
+    liq = tr.get("liq")
+    mark = "💀" if liq else "✅" if net > 0 else "❌"
+    what = "ликвидирована" if liq else "закрыта"
+    head = "%s %s <b>%s · %s%s %s</b>" % (mark, DOT[tr["side"]], esc(coin(tr["sym"])), tr["side"],
+                                           " ×%d" % tr["lev"] if tr.get("lev") else "", what)
+    roe = (" · ROE %s" % spct(100.0 * net / tr["im"])) if tr.get("im") else ""
+    lines = [head, "💰 <b>%s</b> чистыми%s%s" % (money(net), roe, " ≈" if tr.get("approx") else "")]
+    mv = gain_pct(tr["side"], tr["entry"], tr["exit"]) if tr.get("entry") and tr.get("exit") else None
+    lines.append("Вход %s → выход %s%s%s" % (price(tr.get("entry")), price(tr.get("exit")),
+                                            " · %s" % spct(mv) if mv is not None else "",
+                                            " · " + dur(tr["t1"] - tr["t0"]) if tr.get("t0") else ""))
+    q = ["📊 PnL %s · комиссии %s · фандинг %s" % (sm(tr["pnl"]), sm(-tr["fee"]), sm(tr["funding"]))]
+    if tr.get("best") and tr.get("entry"):
+        q.append("↕️ Лучшая %s (%s) · худшая %s (%s)" % (
+            price(tr["best"]), spct(gain_pct(tr["side"], tr["entry"], tr["best"])), price(tr["worst"]),
+            spct(gain_pct(tr["side"], tr["entry"], tr["worst"]))))
+    if tr.get("min_dist") is not None:
+        q.append("💀 Ближе всего к ликвидации: %s%s" % (pct(tr["min_dist"]), " — ступень %d" % tr["min_stage"]
+                                                        if tr.get("min_stage") else ""))
+    extra = []
+    if tr.get("adds"):
+        extra.append("доборов %d%s" % (tr["adds"], " (в минус %d)" % tr["adds_down"] if tr.get("adds_down") else ""))
+    if tr.get("margin_adds"):
+        extra.append("маржу добавлял %d раз" % tr["margin_adds"])
+    if extra:
+        q.append("➕ " + " · ".join(extra))
+    st = []
+    if tr.get("stop") is not None:
+        st.append("🛑 стоп-ордер %s" % ("был" if tr["stop"] else "не стоял"))
+    if tr.get("rule") is not None:
+        st.append("🧭 ADV-3 на входе: %s" % {1: "по правилу", -1: "против", 0: "вне рынка"}[tr["rule"]])
+    if st:
+        q.append(" · ".join(st))
+    if total:
+        q.append("📒 В итогах: %s · успешных %s%%" % (ntrades(total[0]), ru(100.0 * total[1] / total[0], 0)))
+    lines.append("<blockquote expandable>%s</blockquote>" % "\n".join(q))
+    return "\n".join(lines), net > 0 and not liq
+
+
+def morning_text(positions, th, blind, mins_blind):
+    """10:00 in Batumi: «🛡 Сторож активен · 1 позиция · Всё под контролем ♻️» where all is well; else the
+    position nearest the liquidation inside the first stage, or the guard's blindness. Pure."""
+    if blind:
+        return "⚪ <b>Сторож не видит Binance</b> %d мин · позиции без присмотра" % mins_blind
+    head = "🛡 <b>Сторож активен</b> · %s" % npos(len(positions))
+    near = [(distance_pct(p), p) for p in positions if distance_pct(p) is not None and distance_pct(p) <= th[0]]
+    if not near:
+        return head + " · Всё под контролем ♻️"
+    d, p = min(near, key=lambda x: x[0])
+    return head + " · ⚠️ %s у ликвидации: %s" % (esc(coin(p["symbol"])), pct(d))
+
+
+def panel_text(positions, t, th, blind, ranges=None):
+    """The pinned panel: its first line is what the pinned bar shows - the count, the PnL and the position nearest the
+    liquidation - then one line a position. Pure."""
+    ps = sorted(positions, key=lambda q: (distance_pct(q) is None, distance_pct(q) or 0.0))
+    if blind:
+        first = "⚪ Сторож не видит Binance"
+    elif not ps:
+        first = "🛡 Сторож · позиций нет · на посту"
+    else:
+        upnl = sum(p["upnl"] or 0.0 for p in ps)
+        near = next((p for p in ps if distance_pct(p) is not None), None)
+        first = "🛡 Сторож · %s · PnL %s%s" % (npos(len(ps)), sm(upnl),
+                                              " · ближе всех %s %s" % (coin(near["symbol"]), pct(distance_pct(near)))
+                                              if near else "")
+    lines = [first]
+    for p in ps:
+        d = distance_pct(p)
+        g = gain_pct(p["side"], p["entry"], p["mark"]) if p.get("entry") and p.get("mark") else None
+        em, _l = risk_mark(d, th, days_of_range(d, (ranges or {}).get(p["symbol"])))
+        lines.append("%s %s %s%s · %s · ликв. %s %s" % (DOT[p["side"]], esc(coin(p["symbol"])), p["side"],
+                                                       " ×%d" % p["lev"] if p.get("lev") else "", spct(g), pct(d), em))
+    lines.append("<i>обновлено %s · подробно — «Детали»</i>" % hm(t))
+    return "\n".join(lines)
+
+
+# -- the record of closed trades: round trips from fills, and their figures --------------------------------------------
+
+def fill_of(f, rates=None):
+    """One fill of userTrades as (time ms, id, position side, signed quantity on the BOTH/LONG/SHORT book, price, realized
+    PnL, fee in USDT, order id, fee converted or not); None where malformed. Pure."""
+    q, px, t = num(f.get("qty")), num(f.get("price")), f.get("time")
+    if not q or not px or not isinstance(t, int) or f.get("side") not in ("BUY", "SELL"):
+        return None
+    ps = f.get("positionSide") or "BOTH"
+    sgn = 1.0 if f["side"] == "BUY" else -1.0
+    if ps == "SHORT":
+        sgn = -sgn
+    fee, asset, approx = num(f.get("commission")) or 0.0, f.get("commissionAsset") or "USDT", False
+    if asset not in ("USDT", "USDC", "BUSD", "FDUSD"):
+        rate = (rates or {}).get(asset)
+        fee, approx = fee * rate if rate else 0.0, True
+    return (t, f.get("id") or 0, ps, sgn * q, px, num(f.get("realizedPnl")) or 0.0, fee, f.get("orderId"), approx)
+
+
+def trips_of(sym, fills, end_pos, liq_orders=(), rates=None):
+    """Round trips of one symbol from its fills, walked back from `end_pos` - {position side: signed size after the
+    last fill}, BOTH's sign the side, LONG's and SHORT's sizes positive - so that the size before each fill is known.
+    A trip runs from the fill that leaves a size of 0 to the fill that returns it there, a fill that crosses 0 split by
+    its quantity; an add is an opening fill of another order than the one before it, so that one order filled in many
+    fills is one entry; a trip open at the end, or begun before the first fill, is not a trip. Returns (trips, the size
+    at the start). Pure."""
+    rows = sorted((r for r in (fill_of(f, rates) for f in fills) if r), key=lambda r: (r[0], r[1]))
+    out, start = [], {}
+    for ps in sorted({r[2] for r in rows} | set(end_pos)):
+        mine = [r for r in rows if r[2] == ps]
+        pos = (end_pos.get(ps) or 0.0) - sum(r[3] for r in mine)
+        start[ps] = pos
+        cur = None
+        for t, _i, _ps, dq, px, pnl, fee, oid, approx in mine:
+            before, after = pos, pos + dq
+            if abs(before) < QTY_EPS:
+                before = 0.0
+            closing = 0.0 if before == 0.0 or (before > 0) == (dq > 0) else min(abs(dq), abs(before))
+            opening = abs(dq) - closing
+            if cur is not None and closing:
+                k = closing / abs(dq)
+                cur["exit_q"] += closing
+                cur["exit_v"] += closing * px
+                cur["pnl"] += pnl
+                cur["fee"] += fee * k
+                cur["approx"] = cur["approx"] or approx
+                cur["liq"] = cur["liq"] or (oid in liq_orders)
+                if abs(after) < QTY_EPS or (before > 0) != (after > 0) or opening > QTY_EPS:
+                    cur["t1"] = t
+                    out.append(cur)
+                    cur = None
+            if opening > QTY_EPS and (abs(after) >= QTY_EPS):
+                k = opening / abs(dq)
+                side = ("LONG" if after > 0 else "SHORT") if ps == "BOTH" else ps
+                if cur is None and (before == 0.0 or (before > 0) != (after > 0)):
+                    cur = {"sym": sym, "side": side, "t0": t, "t1": None, "entry_q": 0.0, "entry_v": 0.0,
+                           "exit_q": 0.0, "exit_v": 0.0, "pnl": 0.0, "fee": 0.0, "adds": 0, "adds_down": 0,
+                           "qty_max": 0.0, "approx": approx, "liq": False, "oid": None}
+                if cur is not None:
+                    if cur["entry_q"] > 0 and oid != cur["oid"]:
+                        avg = cur["entry_v"] / cur["entry_q"]
+                        cur["adds"] += 1
+                        if (px < avg) if side == "LONG" else (px > avg):
+                            cur["adds_down"] += 1
+                    cur["oid"] = oid
+                    cur["entry_q"] += opening
+                    cur["entry_v"] += opening * px
+                    cur["fee"] += fee * k
+                    cur["qty_max"] = max(cur["qty_max"], abs(after))
+            pos = after
+    trips = []
+    for c in sorted(out, key=lambda c: (c["t1"], c["sym"])):
+        trips.append({"sym": c["sym"], "side": c["side"], "t0": c["t0"] / 1000.0, "t1": c["t1"] / 1000.0,
+                      "entry": c["entry_v"] / c["entry_q"] if c["entry_q"] else None,
+                      "exit": c["exit_v"] / c["exit_q"] if c["exit_q"] else None, "qty": c["qty_max"],
+                      "pnl": c["pnl"], "fee": c["fee"], "funding": 0.0, "adds": c["adds"], "adds_down": c["adds_down"],
+                      "liq": c["liq"], "approx": c["approx"]})
+    return trips, start
+
+
+def funding_for(trip, incomes):
+    """The funding a trip paid or received: income rows FUNDING_FEE of its symbol inside its time. Pure."""
+    t0, t1 = trip["t0"] * 1000, trip["t1"] * 1000
+    return sum(num(r.get("income")) or 0.0 for r in incomes if r.get("incomeType") == "FUNDING_FEE"
+               and r.get("symbol") == trip["sym"] and isinstance(r.get("time"), int) and t0 <= r["time"] <= t1)
+
+
+def wilson(k, n, z=1.96):
+    """The 95% Wilson interval of a share k of n, in percent. Pure."""
+    if n <= 0:
+        return None
+    p = k / n
+    c = (p + z * z / (2 * n)) / (1 + z * z / n)
+    h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    return 100.0 * max(0.0, c - h), 100.0 * min(1.0, c + h)
+
+
+def spark(values, width=12):
+    """The cumulative sum of `values` as a line of eight block heights, at most `width` long. Pure."""
+    if not values:
+        return ""
+    cum, s = [], 0.0
+    for v in values:
+        s += v
+        cum.append(s)
+    if len(cum) > width:
+        cum = [cum[int(round(i * (len(cum) - 1) / (width - 1)))] for i in range(width)]
+    lo, hi = min(cum), max(cum)
+    bars = "▁▂▃▄▅▆▇█"
+    return "".join(bars[0 if hi == lo else int(round(7 * (v - lo) / (hi - lo)))] for v in cum)
+
+
+def group(trips):
+    """(count, wins, net) of trips. Pure."""
+    return len(trips), sum(1 for x in trips if x["net"] > 0), sum(x["net"] for x in trips)
+
+
+def median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    return None if not n else xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2.0
+
+
+def facts_of(trips):
+    """What the record shows, each a fact with its numbers and never advice - averaging down, holding losers, liquidations,
+    trading without a stop, against ADV-3 - each where both its groups hold FACT_MIN trades, the largest difference
+    first; at most three. Pure."""
+    out = []
+
+    def split(name, yes, no, text):
+        a, b = [x for x in trips if yes(x)], [x for x in trips if no(x)]
+        if len(a) >= FACT_MIN and len(b) >= FACT_MIN:
+            na, nb = group(a), group(b)
+            out.append((abs(na[2] / na[0] - nb[2] / nb[0]), text % (ntrades(na[0]), sm(na[2]), sm(nb[2]))))
+    split("down", lambda x: x.get("adds_down"), lambda x: not x.get("adds_down"),
+          "Доборы в минус: %s, итог %s USDT; без них — %s")
+    split("stop", lambda x: x.get("stop") is False, lambda x: x.get("stop") is True,
+          "Без стоп-ордера: %s, итог %s USDT; со стопом — %s")
+    split("rule", lambda x: x.get("rule") == -1, lambda x: x.get("rule") == 1,
+          "Против ADV-3: %s, итог %s USDT; по правилу — %s")
+    wins = [x["t1"] - x["t0"] for x in trips if x["net"] > 0]
+    loss = [x["t1"] - x["t0"] for x in trips if x["net"] <= 0]
+    if len(wins) >= FACT_MIN and len(loss) >= FACT_MIN:
+        mw, ml = median(wins), median(loss)
+        if mw > 0 and ml / mw >= 1.5:
+            out.append((ml / mw, "Убыточные держишь в %s раза дольше прибыльных (медианы %s и %s)" % (
+                ru(ml / mw, 1), dur(ml), dur(mw))))
+    liq = [x for x in trips if x.get("liq")]
+    if liq:
+        out.append((1e9, "Ликвидаций: %d, потеряно %s USDT" % (len(liq), sm(sum(x["net"] for x in liq)))))
+    return [s for _k, s in sorted(out, key=lambda x: -x[0])[:3]]
+
+
+def results_text(trips, t, since=None):
+    """«Итоги»: the record's success rate with its interval, the result after fees and funding with its line, a table
+    by side and by ADV-3 at the entry, and two quotes - the figures and what they show. Pure."""
+    if not trips:
+        return ("📊 <b>Итоги</b>\nЗакрытых сделок пока нет. Сторож запишет каждую — с комиссиями и фандингом; "
+                "история за три месяца подгружается из Binance.")
+    n, k, net = group(trips)
+    first = min(x["t0"] for x in trips)
+    lines = ["📊 <b>Итоги</b> · с %s · %s" % (ddmm(first), ntrades(n))]
+    wi = wilson(k, n) if n >= 10 else None
+    lines.append("🎯 Успешных <b>%s%%</b> (%d из %d)%s" % (ru(100.0 * k / n, 0), k, n,
+                                                         " · 95%%: %s–%s%%" % (ru(wi[0], 0), ru(wi[1], 0)) if wi else ""))
+    lines.append("%s Чистыми <b>%s</b> · %s" % ("💰" if net >= 0 else "🔻", money(net),
+                                                spark([x["net"] for x in sorted(trips, key=lambda x: x["t1"])])))
+    rows = [("", "Сделок", "Успех", "Итог")]
+    for name, sel in (("Лонги", lambda x: x["side"] == "LONG"), ("Шорты", lambda x: x["side"] == "SHORT"),
+                      ("По ADV-3", lambda x: x.get("rule") == 1), ("Против ADV-3", lambda x: x.get("rule") == -1)):
+        g = group([x for x in trips if sel(x)])
+        if g[0]:
+            rows.append((name, str(g[0]), "%d%%" % round(100.0 * g[1] / g[0]), sm(g[2])))
+    w = [max(len(r[i]) for r in rows) for i in range(4)]
+    lines.append("<pre>" + "\n".join(esc(r[0].ljust(w[0]) + "  " + r[1].rjust(w[1]) + "  " + r[2].rjust(w[2]) + "  "
+                                         + r[3].rjust(w[3])) for r in rows) + "</pre>")
+    wins, loss = [x["net"] for x in trips if x["net"] > 0], [x["net"] for x in trips if x["net"] <= 0]
+    q = []
+    if wins and loss:
+        q.append("💚 Средняя прибыль %s · ❤️ средний убыток %s" % (sm(sum(wins) / len(wins)), sm(sum(loss) / len(loss))))
+        pf = sum(wins) / -sum(loss) if sum(loss) < 0 else None
+        q.append("⚖️ Профит-фактор %s · ожидание %s на сделку" % (ru(pf, 2) if pf else "—", sm(net / n)))
+    hw = median([x["t1"] - x["t0"] for x in trips if x["net"] > 0])
+    hl = median([x["t1"] - x["t0"] for x in trips if x["net"] <= 0])
+    if hw is not None and hl is not None:
+        q.append("⏱ Держишь: прибыльные %s · убыточные %s" % (dur(hw), dur(hl)))
+    q.append("💸 Комиссии %s · фандинг %s" % (sm(-sum(x["fee"] for x in trips)), sm(sum(x["funding"] for x in trips))))
+    by = {}
+    for x in trips:
+        by[coin(x["sym"])] = by.get(coin(x["sym"]), 0.0) + x["net"]
+    best = sorted(by.items(), key=lambda kv: -kv[1])
+    if best:
+        q.append("🏆 Лучшие: " + " · ".join("%s %s" % (esc(c), sm(v)) for c, v in best[:3] if v > 0) if best[0][1] > 0
+                 else "🏆 Прибыльных монет нет")
+        worst = [(c, v) for c, v in best[::-1][:3] if v < 0]
+        if worst:
+            q.append("🥀 Худшие: " + " · ".join("%s %s" % (esc(c), sm(v)) for c, v in worst))
+    lines.append("<blockquote expandable>%s</blockquote>" % "\n".join(q))
+    fs = facts_of(trips)
+    tail = "Факты по твоим сделкам, не прогноз и не совет." + (" До %d сделок — мало для выводов." % STATS_MIN
+                                                               if n < STATS_MIN else "")
+    lines.append("<blockquote expandable>🔎 <b>Что видно по цифрам</b>\n%s<i>%s</i></blockquote>" % (
+        "".join("• %s\n" % esc(f) for f in fs) if fs else "Пока ничего, что держалось бы на числах.\n", tail))
+    return "\n".join(lines)
+
+
+# -- ADV-3's state from its frozen file, the account's totals --------------------------------------------------------
+
+ADV3_NAMES = ("LOOKBACKS", "ATR_DAYS", "STOP_N", "DAY", "RELIABILITY", "signs", "signal", "true_range", "unit")
+
+
+def free_names(tree):
+    """The names a module's code reads that it neither binds nor imports, builtins aside. Pure."""
+    import builtins
+    bound, used = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            (bound if isinstance(node.ctx, (ast.Store, ast.Del)) else used).add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+        elif isinstance(node, ast.arg):
+            bound.add(node.arg)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound.update((a.asname or a.name).split(".")[0] for a in node.names)
+    return used - bound - set(dir(builtins))
+
+
+def adv3_path():
+    """ADV-3's file beside this one, as the unit's directory holds it, else the repository's own."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for p in (os.path.join(here, ADV3[0]), os.path.join(here, "..", "advisor", ADV3[0])):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def load_adv3(path):
+    """ADV-3's own definitions from its frozen file (CANON PART VII: the rule's only implementation) - its bytes asserted
+    at ADV3's SHA-256, the named top-level definitions compiled alone, every name they read one of them or of
+    `bisect`, `dt` and `math`; nothing else of the file runs."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    assert hashlib.sha256(data).hexdigest() == ADV3[1], "adv3.py is not the frozen file %s" % ADV3[1][:12]
+    tree = ast.parse(data, filename=path)
+    keep, found = [], set()
+    for node in tree.body:
+        names = []
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            names = [node.name]
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            tg = node.targets[0]
+            names = [tg.id] if isinstance(tg, ast.Name) else \
+                [e.id for e in tg.elts if isinstance(e, ast.Name)] if isinstance(tg, ast.Tuple) else []
+        if set(names) & set(ADV3_NAMES):
+            keep.append(node)
+            found.update(names)
+    assert set(ADV3_NAMES) <= found, "adv3.py lacks %s" % sorted(set(ADV3_NAMES) - found)
+    mod = ast.Module(body=keep, type_ignores=[])
+    env = {"bisect": bisect, "dt": dt, "math": math}
+    free = free_names(mod) - set(env)
+    assert not free, "adv3.py's rules read %s" % sorted(free)
+    ns = dict(env)
+    exec(compile(mod, path, "exec"), ns)
+    return types.SimpleNamespace(**{n: ns[n] for n in ADV3_NAMES})
+
+
+def candles_of(doc, now_ms):
+    """{UTC day: (open, high, low, close)} of a klines reply's closed daily candles. Pure."""
+    out = {}
+    for r in doc if isinstance(doc, list) else []:
+        if isinstance(r, list) and len(r) >= 7 and isinstance(r[6], int) and r[6] < now_ms:
+            out[dt.datetime.fromtimestamp(int(r[0]) / 1000, dt.timezone.utc).date()] = tuple(float(x) for x in r[1:5])
+    return out
+
+
+def rule_state(adv, c, t):
+    """ADV-3 at the last daily close before `t`, by the rule's own functions: (signal, the sum of its four signs, the
+    advisor's rating, N - the mean true range of 20 days - as a percent of that close); None before the rule's
+    lookbacks exist. Pure."""
+    day = dt.datetime.fromtimestamp(t, dt.timezone.utc).date()
+    days = sorted(d for d in c if d < day)
+    if len(days) < 2:
+        return None
+    closes = [c[d][3] for d in days]
+    i = len(days) - 1
+    s = adv.signs(days, closes, i)
+    if s is None:
+        return None
+    u = adv.unit(c, days, i)
+    return adv.signal(days, closes, i), sum(x for x, _j, _L in s), adv.RELIABILITY, (50.0 * u / closes[i]) if u else None
+
+
+def account_of(doc):
+    """The account's equity, its free balance, its wallet and its unrealized PnL from /fapi/v3/account; None where a
+    figure is missing. Pure."""
+    if not isinstance(doc, dict):
+        return None
+    b, f = num(doc.get("totalMarginBalance")), num(doc.get("availableBalance"))
+    if b is None or f is None:
+        return None
+    return {"balance": b, "free": f, "wallet": num(doc.get("totalWalletBalance")),
+            "upnl": num(doc.get("totalUnrealizedProfit"))}
+
+
 # ---- the guard: one cycle at a time, every effect through its stand-ins in the self-test ---------------------------
 
 class Guard:
-    def __init__(self, creds, net=None, now=time.time, var=VAR, uid=0, notify=sd_notify):
+    def __init__(self, creds, net=None, now=time.time, var=VAR, uid=0, notify=sd_notify, track=True):
         self.creds, self.now, self.var, self.uid, self.notify = creds, now, var, uid, notify
         self.net = net or Net()
         self.scrub = Scrub(creds)
@@ -1015,6 +1851,29 @@ class Guard:
         self.min_seen = None
         self.bn_error, self.bn_backoff, self.err_last = None, 0.0, (None, 0.0)
         self.disk_faults = 0
+        # the third version (TZ-66): trades followed, their record, the views
+        self.prev = st
+        self.track_on = track
+        self.open_trades = self.load_json("trades-open.json", {}) if track and \
+            os.path.exists(os.path.join(var, "trades-open.json")) else None if track else {}
+        self.settling, self.hist_job, self.bg_left = [], None, 0
+        self.history_done = st.get("history_done") if isinstance(st.get("history_done"), str) else None
+        self.orders, self.orders_t, self.account, self.account_t = None, 0.0, None, 0.0
+        self.rules, self.ranges, self.rules_day, self.kcache = {}, {}, {}, {}
+        self.morning_day = st.get("morning_day")
+        self.panel_on = st.get("panel") is not False
+        self.panel_id = st.get("panel_id") if isinstance(st.get("panel_id"), int) else None
+        self.panel_t, self.panel_last = 0.0, None
+        self.effects_ok = st.get("effects_ok") is not False
+        self.details_ids = []
+        self.code = None
+        self.adv = None
+        if track:
+            try:
+                path = adv3_path()
+                self.adv = load_adv3(path) if path else None
+            except Exception as e:
+                self.err("adv3", e)
 
     # -- record ------------------------------------------------------------------------------------------------------
     def load_state(self):
@@ -1047,8 +1906,14 @@ class Guard:
                                                                  if self.apps[s] is not self.po),
                "blind": self.blind, "last_error": self.last_error, "key_ok": self.key_ok,
                "key_checked": utc(self.key_checked) if self.key_checked else None, "dead_man": bool(self.hc),
-               "outbox": len(self.outbox), "disk_faults": self.disk_faults, "pid": os.getpid()}
+               "outbox": len(self.outbox), "disk_faults": self.disk_faults, "pid": os.getpid(),
+               "version": VERSION, "code": self.code, "stopped_at": None, "morning_day": self.morning_day,
+               "panel": self.panel_on, "panel_id": self.panel_id, "effects_ok": self.effects_ok,
+               "history_done": self.history_done, "trades_open": len(self.open_trades or {}),
+               "settling": len(self.settling), "adv3": self.adv is not None}
         self.next_state = t + STATE_S
+        if self.track_on and self.open_trades is not None:
+            self.save_json("trades-open.json", self.open_trades)
         for name, body in (("state.json", doc), ("memory.json", self.mem)):
             try:
                 replace_private(os.path.join(self.var, name), (json.dumps(body, sort_keys=True) + "\n").encode(),
@@ -1080,9 +1945,11 @@ class Guard:
             self.journal("error", where=where, error=self.last_error)
 
     # -- sending -----------------------------------------------------------------------------------------------------
-    def say(self, text, quiet=False, buttons=None, card=None):
-        """A Telegram message queued; `card` = (key, stage) makes it that position's live card once sent."""
-        m = {"to": "tg", "text": text, "quiet": quiet, "buttons": buttons, "card": card, "tries": 0}
+    def say(self, text, quiet=False, buttons=None, card=None, newcard=None, details=None, effect=None):
+        """A Telegram message queued; `card` = (key, stage) makes it that position's live card once sent, `newcard` a
+        new position's card, `details` the index of a «Детали» message; `effect` its animation."""
+        m = {"to": "tg", "text": text, "quiet": quiet, "buttons": buttons, "card": card, "tries": 0,
+             "newcard": newcard, "details": details, "effect": effect}
         self.outbox.append(m)
         return m
 
@@ -1116,10 +1983,25 @@ class Guard:
             try:
                 if m["to"] == "tg":
                     tg_sent += 1
-                    r = self.tg.send(self.chat, m["text"], m["quiet"], m["buttons"])
+                    try:
+                        r = self.tg.send(self.chat, m["text"], m["quiet"], m["buttons"], m.get("effect"))
+                    except Refused as e:
+                        if m.get("effect") and "effect" in str(e.words).lower():
+                            self.effects_ok, m["effect"] = False, None
+                            self.journal("effect_refused")
+                        elif m.get("buttons") and m["buttons"] != plain_buttons(m["buttons"]):
+                            m["buttons"] = plain_buttons(m["buttons"])
+                            self.journal("buttons_refused", words=str(e.words)[:120])
+                        else:
+                            raise
+                        r = self.tg.send(self.chat, m["text"], m["quiet"], m["buttons"], m.get("effect"))
                     if m.get("card") and isinstance(r, dict) and m["card"][0] in self.watch:
                         w = self.watch[m["card"][0]]
                         w["card"], w["lvl"], w["t_edit"] = r.get("message_id"), m["card"][1], self.now()
+                    if m.get("newcard") and isinstance(r, dict) and m["newcard"] in (self.open_trades or {}):
+                        self.open_trades[m["newcard"]]["card"] = r.get("message_id")
+                    if m.get("details") is not None and isinstance(r, dict) and m["details"] < len(self.details_ids):
+                        self.details_ids[m["details"]] = r.get("message_id")
                 else:
                     t = self.now()
                     r = self.apps[m["app"]].send(m["title"], m["text"], m["priority"], m["expire"], m["sound"],
@@ -1212,6 +2094,11 @@ class Guard:
                          engaged=self.engaged(p["key"]))
         for ev, p, _m in gains:
             self.journal(ev["kind"], key=p["key"], gain=ev["gain"], stage=ev.get("stage"), mark=p["mark"])
+        if self.track_on:
+            try:
+                self.track(pos, t)
+            except Exception as e:
+                self.err("track", e)
         self.polls_ok += 1
         if self.blind:
             self.blind = False
@@ -1336,8 +2223,7 @@ class Guard:
                 g = gain_pct(q["side"], q["entry"], q["mark"])
                 self.say("%s\n📊 Пока ты был в деле: %s. Сейчас <b>%s</b> от входа, пик %s в %s." % (
                     head(q), "новый рекорд" if kind == "record" else "откат от пика", spct(g),
-                    spct(gain_pct(q["side"], q["entry"], m["best"])), hm(m["best_t"])), quiet=True,
-                    buttons=[link_row(q)])
+                    spct(gain_pct(q["side"], q["entry"], m["best"])), hm(m["best_t"])), quiet=True)
 
     def tend(self):
         """Every watched position, each pass: margin added seen, his work's end or its last line, the danger's end,
@@ -1484,6 +2370,17 @@ class Guard:
         if not mine:
             self.journal("foreign_chat")
             return
+        if data in ("det:r", "res:r"):
+            self.journal("command", cmd=data)
+            if data == "det:r":
+                self.details(edit=True)
+            else:
+                self.results(edit_id=(cq.get("message") or {}).get("message_id"))
+            try:
+                self.tg.answer(cq.get("id"), "🔄 Обновлено")
+            except Exception as e:
+                self.err("answer", e)
+            return
         ok = data.startswith("eng:") and self.engage(data[4:], "telegram")
         self.journal("command", cmd="engage" if ok else "button")
         try:
@@ -1507,8 +2404,8 @@ class Guard:
             if m is not None:
                 m["test"] = True
                 self.say("🔔 Тестовый звонок отправлен — подтверди его в Pushover.")
-        elif cmd in ("thresholds", "settings", "target", "profit") and not args:
-            self.say(settings_card(self.th, self.target, self.profit_from))
+        elif cmd in ("thresholds", "settings", "target", "profit", "panel") and not args:
+            self.say(settings_card(self.th, self.target, self.profit_from, self.panel_on))
         elif cmd in ("thresholds", "target", "profit"):
             v = {"thresholds": thresholds_of, "target": target_of, "profit": profit_of}[cmd](args)
             if v is None:
@@ -1526,13 +2423,29 @@ class Guard:
                 self.profit_from = v
             self.journal(cmd, value=list(v) if cmd == "thresholds" else v)
             self.save_state()
-            self.say("✅ Задано.\n" + settings_card(self.th, self.target, self.profit_from))
+            self.say("✅ Задано.\n" + settings_card(self.th, self.target, self.profit_from, self.panel_on))
         elif cmd == "settings":
-            self.say(settings_card(self.th, self.target, self.profit_from))
+            self.say(settings_card(self.th, self.target, self.profit_from, self.panel_on))
         elif cmd == "help":
             self.say(help_card(self.th, self.target, self.profit_from))
+        elif cmd == "details":
+            self.details()
+        elif cmd == "results":
+            self.results()
+        elif cmd == "panel" and args[:1] in (["вкл"], ["on"], ["выкл"], ["off"]):
+            on = args[0] in ("вкл", "on")
+            if not on and self.panel_id:
+                try:
+                    self.tg.call("unpinChatMessage", chat_id=self.chat, message_id=int(self.panel_id))
+                except Exception as e:
+                    self.err("unpin", e)
+                self.panel_id = None
+            self.panel_on, self.panel_t, self.panel_last = on, 0.0, None
+            self.journal("panel", on=on)
+            self.save_state()
+            self.say("✅ Панель %s." % ("включена — закреплю её сверху чата" if on else "выключена и откреплена"))
         else:
-            self.say("Команды — на кнопках внизу: Статус · Тест · Настройки · Помощь.")
+            self.say("Команды — на кнопках внизу: Статус · Детали · Итоги · Настройки · Тест · Помощь.")
 
     def check_test(self):
         t = self.now()
@@ -1610,13 +2523,18 @@ class Guard:
 
     def cycle(self):
         """One pass: the clock, the key's permissions, the positions, blindness, brackets, the calls' receipts, the
-        watched positions, the chat, the test, the heartbeat, the outbox, the dead-man, the record, the watchdog. A
-        step's fault is journaled and stops no other step; a key that can do more than read stops the guard."""
+        watched positions, the chat, the test, the heartbeat; since TZ-66 the morning, the orders, a settlement, ADV-3's
+        states, the history and the panel - one background request a pass among the last four; the outbox, the
+        dead-man, the record, the watchdog. A step's fault is journaled and stops no other step; a key that can do more
+        than read stops the guard."""
         if self.now() >= self.next_key:
             self.check_key()
+        self.bg_left = 1
         for name, f in (("sync", self.sync), ("poll", self.poll), ("blind", self.check_blind),
                         ("brackets", self.refresh_brackets), ("alarms", self.check_alarms), ("tend", self.tend),
                         ("telegram", self.telegram), ("test", self.check_test), ("heartbeat", self.heartbeat),
+                        ("morning", self.morning), ("orders", self.orders_step), ("settle", self.settle),
+                        ("rules", self.rules_step), ("history", self.history), ("panel", self.panel),
                         ("flush", self.flush), ("dead-man", self.ping), ("tick", self.tick)):
             try:
                 f()
@@ -1625,6 +2543,475 @@ class Guard:
             except Exception as e:
                 self.err(name, e)
         self.notify("WATCHDOG=1")
+
+
+    # -- the third version: trades followed, their record, the views (TZ-66) ---------------------------------------
+    def load_json(self, name, default=None):
+        try:
+            with open(os.path.join(self.var, name), encoding="utf-8") as fh:
+                doc = json.load(fh)
+            return doc if isinstance(doc, type(default)) or default is None else default
+        except (OSError, ValueError):
+            return default
+
+    def save_json(self, name, doc):
+        try:
+            replace_private(os.path.join(self.var, name), (json.dumps(doc, sort_keys=True, ensure_ascii=False) +
+                                                           "\n").encode(), self.uid)
+        except OSError:
+            self.disk_faults += 1
+
+    def record(self):
+        """Every closed trade of trades.jsonl, oldest first; a line that does not parse is skipped."""
+        out = []
+        try:
+            with open(os.path.join(self.var, "trades.jsonl"), encoding="utf-8") as fh:
+                for ln in fh:
+                    try:
+                        x = json.loads(ln)
+                    except ValueError:
+                        continue
+                    if isinstance(x, dict) and isinstance(x.get("net"), (int, float)) and x.get("t1"):
+                        out.append(x)
+        except OSError:
+            pass
+        return sorted(out, key=lambda x: x["t1"])
+
+    def append_trades(self, trips):
+        path = os.path.join(self.var, "trades.jsonl")
+        try:
+            private_dir(self.var, self.uid)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                for x in trips:
+                    os.write(fd, (json.dumps(x, sort_keys=True, ensure_ascii=False) + "\n").encode())
+            finally:
+                os.close(fd)
+        except OSError:
+            self.disk_faults += 1
+
+    def background(self):
+        """One request a pass outside the positions' read, so that a history or a settlement never slows an alarm."""
+        if self.bg_left <= 0:
+            return False
+        self.bg_left -= 1
+        return True
+
+    def track(self, pos, t):
+        """Every position followed from the read that first shows it: a new one told with its card - at the third
+        version's first start every open one adopted in silence - an add, a partial close and margin added each told
+        quietly, its worst and best prices and its nearest liquidation kept; one absent from two reads in a row is
+        closed and its result read from its fills (`settle`)."""
+        here = {p["key"]: p for p in pos}
+        first, changed = self.open_trades is None, False
+        if first:
+            self.open_trades = {}
+        for key, p in here.items():
+            tr = self.open_trades.get(key)
+            d = distance_pct(p)
+            if tr is None:
+                tr = self.open_trades[key] = {
+                    "sym": p["symbol"], "side": p["side"], "ps": p.get("ps", "BOTH"), "t0": None if first else t,
+                    "adopted": first, "entry": p.get("entry"), "qty": p["qty"], "lev": p.get("lev"),
+                    "iso": p.get("isolated"), "liq": p.get("liq"), "wallet": p.get("wallet"), "im": p.get("im"),
+                    "best": p.get("mark"), "worst": p.get("mark"), "min_dist": d,
+                    "min_stage": crossed(d, self.th) if d is not None else 0, "adds": 0, "adds_down": 0,
+                    "margin_adds": 0, "stop": None, "rule": None, "card": None, "card_until": t + NEW_LIVE_S, "gone": 0}
+                rs = self.rules.get(p["symbol"])
+                if rs and not first:
+                    tr["rule"] = rs[0]
+                self.journal("trade_adopted" if first else "trade_open", key=key, entry=p.get("entry"), qty=p["qty"],
+                             lev=p.get("lev"))
+                changed = True
+                if not first:
+                    stop, tp = order_view(self.orders, p)
+                    body, _b = new_card(p, self.mmr.get(p["symbol"]), self.th, t, rs[:3] if rs else None,
+                                        self.ranges.get(p["symbol"]), self.account, stop, tp, self.orders is not None)
+                    self.say(body, newcard=key)
+                continue
+            tr["gone"] = 0
+            mk = p.get("mark")
+            if mk:
+                better = (lambda a, b: a > b) if p["side"] == "LONG" else (lambda a, b: a < b)
+                tr["best"] = mk if not tr.get("best") or better(mk, tr["best"]) else tr["best"]
+                tr["worst"] = mk if not tr.get("worst") or better(tr["worst"], mk) else tr["worst"]
+            if d is not None and (tr.get("min_dist") is None or d < tr["min_dist"]):
+                tr["min_dist"], tr["min_stage"] = d, max(tr.get("min_stage") or 0, crossed(d, self.th))
+            q0, e0, w0, l0 = tr["qty"], tr.get("entry"), tr.get("wallet"), tr.get("liq")
+            if p["qty"] > q0 * (1 + ADD_REL):
+                down = bool(e0 and mk and ((mk < e0) if p["side"] == "LONG" else (mk > e0)))
+                tr["adds"] += 1
+                tr["adds_down"] += 1 if down else 0
+                tr["last_add_down"] = down
+                self.journal("trade_add", key=key, qty0=q0, qty=p["qty"], down=down)
+                self.say(change_card(p, "add", tr, q0, p["qty"], e0, p.get("entry")), quiet=True)
+            elif p["qty"] < q0 * (1 - ADD_REL):
+                sgn = 1.0 if p["side"] == "LONG" else -1.0
+                tr["last_realized"] = sgn * (mk - e0) * (q0 - p["qty"]) if mk and e0 else None
+                self.journal("trade_reduce", key=key, qty0=q0, qty=p["qty"])
+                self.say(change_card(p, "reduce", tr, q0, p["qty"], e0, p.get("entry")), quiet=True)
+            elif p.get("isolated") and w0 and p.get("wallet") and \
+                    p["wallet"] - w0 > max(WALLET_MIN, WALLET_REL * w0):
+                tr["margin_adds"] += 1
+                self.journal("trade_margin", key=key, wallet0=w0, wallet=p["wallet"])
+                if key not in self.watch:
+                    self.say(change_card(p, "margin", tr, q0, p["qty"], e0, e0, l0, w0), quiet=True)
+            tr.update(qty=p["qty"], entry=p.get("entry") or e0, liq=p.get("liq"), wallet=p.get("wallet"),
+                      lev=p.get("lev") or tr.get("lev"), upnl=p.get("upnl"), mark=mk,
+                      im=max(tr.get("im") or 0.0, p.get("im") or 0.0) or None)
+        for key in list(self.open_trades):
+            if key in here:
+                continue
+            tr = self.open_trades[key]
+            tr["gone"] = tr.get("gone", 0) + 1
+            if tr["gone"] >= 2:
+                del self.open_trades[key]
+                self.settling.append({"key": key, "tr": tr, "t_close": t, "next": t, "tries": 0, "fills": None,
+                                      "win": 0, "trip": None})
+                self.journal("trade_gone", key=key)
+                changed = True
+        if first or changed:
+            self.save_json("trades-open.json", self.open_trades)
+
+    def end_pos(self, sym, ps):
+        """The size of `sym`'s book `ps` now: BOTH signed, LONG and SHORT positive; 0 where nothing is open."""
+        for p in self.positions:
+            if p["symbol"] == sym and p.get("ps", "BOTH") == ps:
+                return p.get("amt", 0.0) if ps == "BOTH" else p["qty"]
+        return 0.0
+
+    def settle(self):
+        """A closed trade's result read from Binance, one request a pass: its fills, week by week back from now until
+        they hold the whole trip - read again every SETTLE_EVERY_S while the closing fill is not yet listed - then its
+        funding and whether Binance liquidated it; its card and its line in the record. After SETTLE_GIVEUP_S the
+        last read's PnL is the result, marked ≈."""
+        t = self.now()
+        if not self.settling or t < self.settling[0]["next"] or not self.background():
+            return
+        job = self.settling[0]
+        tr, sym = job["tr"], job["tr"]["sym"]
+        now_ms = int(t * 1000) + self.bn.offset_ms
+        floor = int(((tr["t0"] - 120) if tr.get("t0") else (t - HIST_DAYS * 86400)) * 1000)
+        try:
+            if job["trip"] is None:
+                if job["fills"] is None:
+                    job["fills"], job["win"] = [], 0
+                hi = now_ms - job["win"] * WEEK_MS
+                lo = max(floor, hi - WEEK_MS + 1)
+                if hi > lo:
+                    job["fills"] += self.bn.user_trades(sym, lo, hi)
+                job["win"] += 1
+                rates = {}
+                for f in job["fills"]:
+                    a = f.get("commissionAsset")
+                    if a and a not in ("USDT", "USDC", "BUSD", "FDUSD") and a not in rates:
+                        rates[a] = self.bn.ticker(a + "USDT")
+                trips, _s = trips_of(sym, job["fills"], {tr.get("ps", "BOTH"): self.end_pos(sym, tr.get("ps", "BOTH"))},
+                                     rates=rates)
+                mine = [x for x in trips if x["side"] == tr["side"] and job["t_close"] - 900 <= x["t1"] <=
+                        job["t_close"] + 60]
+                if mine:
+                    job["trip"], job["stage"] = mine[-1], "funding"
+                elif lo <= floor:
+                    job["tries"] += 1
+                    job["fills"] = None
+                    job["next"] = t + SETTLE_EVERY_S
+                    if t - job["t_close"] >= SETTLE_GIVEUP_S:
+                        self.finish_trade(job, None)
+                return
+            x = job["trip"]
+            if job["stage"] == "funding":
+                inc = self.bn.income(int(x["t0"] * 1000), int(x["t1"] * 1000) + 1000, "FUNDING_FEE", sym)
+                x["funding"] = funding_for(x, inc)
+                job["stage"] = "liq"
+                return
+            hi = int(x["t1"] * 1000) + 60000
+            force = self.bn.force_orders(max(hi - WEEK_MS + 1, int(x["t0"] * 1000)), hi, sym)
+            ids = {o.get("orderId") for o in force if isinstance(o, dict)}
+            if ids:
+                again, _s = trips_of(sym, job["fills"], {tr.get("ps", "BOTH"): self.end_pos(sym, tr.get("ps", "BOTH"))},
+                                     ids)
+                x["liq"] = any(y["liq"] for y in again if abs(y["t1"] - x["t1"]) < 1)
+            self.finish_trade(job, x)
+        except Exception as e:
+            self.err("settle", e)
+            job["next"] = t + 30
+
+    def finish_trade(self, job, x):
+        """A closed trade's line in the record and its card: the fills' figures where they were read, else ≈ from the
+        last read; the guard's own memory of it - its worst and best prices, its nearest liquidation, its adds and
+        margin, its stop and ADV-3 at the entry - beside them."""
+        tr = job["tr"]
+        self.settling.pop(0)
+        if x is None:
+            x = {"sym": tr["sym"], "side": tr["side"], "t0": tr.get("t0"), "t1": job["t_close"], "entry": tr.get("entry"),
+                 "exit": tr.get("mark"), "qty": tr["qty"], "pnl": tr.get("upnl") or 0.0, "fee": 0.0, "funding": 0.0,
+                 "adds": tr.get("adds", 0), "adds_down": tr.get("adds_down", 0), "liq": False, "approx": True}
+        rec = dict(x)
+        rec.update(src="live", lev=tr.get("lev"), iso=tr.get("iso"), best=tr.get("best"), worst=tr.get("worst"),
+                   min_dist=tr.get("min_dist"), min_stage=tr.get("min_stage"), margin_adds=tr.get("margin_adds", 0),
+                   stop=tr.get("stop"), rule=tr.get("rule"), adopted=tr.get("adopted"),
+                   im=(tr["im"] if tr.get("im") else None))
+        rec["adds"] = max(rec.get("adds") or 0, tr.get("adds", 0))
+        rec["adds_down"] = max(rec.get("adds_down") or 0, tr.get("adds_down", 0))
+        rec["net"] = rec["pnl"] - rec["fee"] + rec["funding"]
+        if not rec.get("t0"):
+            rec["t0"] = rec["t1"]
+        seen = [v for v in (rec.get("best"), rec.get("worst"), rec.get("entry"), rec.get("exit")) if v]
+        if seen:
+            hi_, lo_ = max(seen), min(seen)
+            rec["best"], rec["worst"] = (hi_, lo_) if rec["side"] == "LONG" else (lo_, hi_)
+        self.append_trades([rec])
+        rows = self.record()
+        body, win = close_card(rec, (len(rows), sum(1 for r in rows if r["net"] > 0)))
+        self.say(body, effect=EFFECT_WIN if win and self.effects_ok else None)
+        self.journal("trade_closed", key=job["key"], net=round(rec["net"], 2), liq=rec["liq"], approx=rec["approx"],
+                     tries=job["tries"])
+
+    def orders_step(self, force=False):
+        """The open stop, take-profit and limit orders of every symbol, every ORDERS_S while a position is open: each
+        position's memory notes whether a stop stood, and a new position's card, live for NEW_LIVE_S, shows it."""
+        t = self.now()
+        if not self.positions or (not force and t - self.orders_t < ORDERS_S):
+            return
+        self.orders_t = t
+        try:
+            self.orders = parse_orders(self.bn.algo_orders(), self.bn.open_orders())
+        except Exception as e:
+            self.err("orders", e)
+            return
+        for p in self.positions:
+            tr = (self.open_trades or {}).get(p["key"])
+            if tr is None:
+                continue
+            stop, tp = order_view(self.orders, p)
+            tr["stop"] = bool(tr.get("stop")) or stop is not None
+            if tr.get("card") and t < tr.get("card_until", 0):
+                rs = self.rules.get(p["symbol"])
+                body, _b = new_card(p, self.mmr.get(p["symbol"]), self.th, t, rs[:3] if rs else None,
+                                    self.ranges.get(p["symbol"]), self.account, stop, tp, True)
+                try:
+                    self.tg.edit(self.chat, tr["card"], body)
+                except Exception as e:
+                    self.err("edit", e)
+
+    def account_now(self, max_age=ACCOUNT_S):
+        t = self.now()
+        if self.account is None or t - self.account_t >= max_age:
+            try:
+                self.account, self.account_t = account_of(self.bn.account()), t
+            except Exception as e:
+                self.err("account", e)
+        return self.account
+
+    def candles(self, sym):
+        """A coin's closed daily candles, read once a UTC day."""
+        t = self.now()
+        day = utc(t)[:10]
+        got = self.kcache.get(sym)
+        if got is None or got[0] != day:
+            got = self.kcache[sym] = (day, candles_of(self.bn.klines(sym), int(t * 1000) + self.bn.offset_ms))
+        return got[1]
+
+    def rules_step(self):
+        """ADV-3's state for each open position's coin, a coin a pass, once a UTC day: the rule's signal, the sum of its
+        signs and the coin's ordinary day, N; a position opened since takes it as its state at the entry."""
+        if self.adv is None:
+            return
+        t = self.now()
+        day = utc(t)[:10]
+        for p in self.positions:
+            sym = p["symbol"]
+            if self.rules_day.get(sym) == day:
+                continue
+            if not self.background():
+                return
+            self.rules_day[sym] = day
+            try:
+                st = rule_state(self.adv, self.candles(sym), t)
+            except Exception as e:
+                self.err("rules %s" % sym, e)
+                continue
+            if st:
+                self.rules[sym], self.ranges[sym] = st[:3], st[3]
+                for tr in (self.open_trades or {}).values():
+                    if tr["sym"] == sym and tr.get("rule") is None and not tr.get("adopted"):
+                        tr["rule"] = st[0]
+            return
+
+    def history(self):
+        """The record's past: the last HIST_DAYS days of the account's realized PnL, funding, liquidations and fills -
+        one request a pass, after every settlement - turned into round trips that closed before the history began, each
+        with ADV-3's state at its entry, written once (state.json's `history_done`); a trip the record holds already -
+        its symbol and side, its close within 900 s - is not written again."""
+        if self.history_done or self.settling or self.polls_ok < 1:
+            return
+        h = self.hist_job
+        t = self.now()
+        if h is None:
+            end = int(t * 1000) + self.bn.offset_ms
+            h = self.hist_job = {"stage": "income", "end": end, "start": end - HIST_DAYS * 86400 * 1000, "syms": [],
+                                 "fund": [], "liq": set(), "fills": {}, "i": 0, "w": 0, "trips": [],
+                                 "pos": {(p["symbol"], p.get("ps", "BOTH")): p.get("amt", 0.0) if p.get("ps", "BOTH")
+                                         == "BOTH" else p["qty"] for p in self.positions}}
+            self.journal("history", stage="start")
+        if not self.background():
+            return
+        try:
+            if h["stage"] == "income":
+                rows = self.bn.income(h["start"], h["end"], "REALIZED_PNL")
+                h["syms"] = sorted({r.get("symbol") for r in rows if r.get("symbol")})
+                h["stage"] = "funding"
+            elif h["stage"] == "funding":
+                h["fund"] = self.bn.income(h["start"], h["end"], "FUNDING_FEE")
+                h["stage"] = "force"
+            elif h["stage"] == "force":
+                hi = h["end"] - h["w"] * WEEK_MS
+                lo = max(h["start"], hi - WEEK_MS + 1)
+                h["liq"].update(o.get("orderId") for o in self.bn.force_orders(lo, hi) if isinstance(o, dict))
+                h["w"] += 1
+                if lo <= h["start"]:
+                    h["stage"], h["w"] = "fills", 0
+            elif h["stage"] == "fills":
+                if h["i"] >= len(h["syms"]):
+                    h["stage"] = "trips"
+                    return
+                sym = h["syms"][h["i"]]
+                hi = h["end"] - h["w"] * WEEK_MS
+                lo = max(h["start"], hi - WEEK_MS + 1)
+                h["fills"].setdefault(sym, []).extend(self.bn.user_trades(sym, lo, hi))
+                h["w"] += 1
+                if lo <= h["start"]:
+                    h["i"], h["w"] = h["i"] + 1, 0
+            elif h["stage"] == "trips":
+                cut = h["end"] / 1000.0
+                rates = {}
+                for sym, fills in sorted(h["fills"].items()):
+                    for f in fills:
+                        a = f.get("commissionAsset")
+                        if a and a not in ("USDT", "USDC", "BUSD", "FDUSD") and a not in rates:
+                            rates[a] = self.bn.ticker(a + "USDT")
+                    pos = {ps: v for (s, ps), v in h["pos"].items() if s == sym}
+                    trips, _s = trips_of(sym, fills, pos or {"BOTH": 0.0}, h["liq"], rates)
+                    for x in trips:
+                        if x["t1"] < cut:
+                            x["funding"] = funding_for(x, h["fund"])
+                            x.update(src="history", net=x["pnl"] - x["fee"] + x["funding"], rule=None)
+                            h["trips"].append(x)
+                h["stage"], h["i"] = "rules", 0
+                h["rsyms"] = sorted({x["sym"] for x in h["trips"]})
+            elif h["stage"] == "rules":
+                if h["i"] < len(h["rsyms"]):
+                    sym = h["rsyms"][h["i"]]
+                    h["i"] += 1
+                    c = self.candles(sym)
+                    for x in h["trips"]:
+                        if x["sym"] == sym:
+                            st = rule_state(self.adv, c, x["t0"]) if self.adv else None
+                            x["rule"] = st[0] if st else None
+                    return
+                have = [(r["sym"], r["side"], r["t1"]) for r in self.record()]
+                new = [x for x in h["trips"] if not any(s == x["sym"] and d == x["side"] and abs(t1 - x["t1"]) <= 900
+                                                         for s, d, t1 in have)]
+                self.append_trades(sorted(new, key=lambda x: x["t1"]))
+                self.history_done, self.hist_job = utc(h["end"] / 1000.0), None
+                self.journal("history", stage="done", trips=len(new), held=len(h["trips"]) - len(new),
+                             symbols=len(h["syms"]))
+                self.save_state()
+        except Exception as e:
+            self.err("history", e)
+
+    def morning(self):
+        """«Сторож активен» at MORNING_LOCAL in Batumi, once a day, within its first fifteen minutes, quietly."""
+        t = self.now()
+        loc = dt.datetime.fromtimestamp(t, LOCAL)
+        h, m = MORNING_LOCAL
+        start = loc.replace(hour=h, minute=m, second=0, microsecond=0)
+        day = loc.strftime("%Y-%m-%d")
+        if self.morning_day == day or not start <= loc < start + dt.timedelta(minutes=15):
+            return
+        self.morning_day = day
+        self.say(morning_text(self.positions, self.th, self.blind, round((t - self.last_ok) / 60)), quiet=True)
+        self.journal("morning")
+        self.next_state = 0.0
+
+    def panel(self):
+        """The pinned panel: made and pinned once, then edited at most every PANEL_S - its first line is what the
+        pinned bar shows. A panel Telegram no longer has turns it off: «Панель вкл» makes it again."""
+        t = self.now()
+        if not self.panel_on or t - self.panel_t < PANEL_S:
+            return
+        self.panel_t = t
+        text = panel_text(self.positions, t, self.th, self.blind, self.ranges)
+        try:
+            if self.panel_id is None:
+                r = self.tg.send(self.chat, text, quiet=True)
+                self.panel_id = r.get("message_id") if isinstance(r, dict) else None
+                if self.panel_id:
+                    self.tg.pin(self.chat, self.panel_id)
+                    self.journal("panel", made=True)
+                    self.next_state = 0.0
+            elif text != self.panel_last:
+                self.tg.edit(self.chat, self.panel_id, text)
+            self.panel_last = text
+        except Exception as e:
+            self.err("panel", e)
+            if isinstance(e, Refused) and "not found" in str(e.words):
+                self.panel_on, self.panel_id = False, None
+                self.journal("panel", gone=True)
+                self.next_state = 0.0
+
+    def details(self, edit=False):
+        """«Детали»: the account's totals and one card a position, its expandable quote holding the rest; the last
+        message's buttons copy each margin to the target and refresh the view in place."""
+        t = self.now()
+        self.orders_step(force=t - self.orders_t >= 15)
+        acc = self.account_now()
+        msgs = details_messages(self.positions, self.mmr, self.th, self.target, t, self.open_trades, self.orders,
+                                self.rules, self.ranges, acc)
+        buttons = details_buttons(self.positions, self.mmr, self.target)
+        if edit and self.details_ids and len(self.details_ids) == len(msgs):
+            for k, (mid, text) in enumerate(zip(self.details_ids, msgs)):
+                try:
+                    self.tg.edit(self.chat, mid, text, buttons if k == len(msgs) - 1 else None)
+                except Exception as e:
+                    self.err("edit", e)
+            return
+        self.details_ids = [None] * len(msgs)
+        for k, text in enumerate(msgs):
+            self.say(text, quiet=True, buttons=buttons if k == len(msgs) - 1 else None, details=k)
+        self.journal("details", positions=len(self.positions), messages=len(msgs))
+
+    def results(self, edit_id=None):
+        """«Итоги» from the record, with the history's progress where it is still being read."""
+        rows = self.record()
+        text = results_text(rows, self.now())
+        if not self.history_done:
+            h = self.hist_job
+            done = (h["i"] / max(1, len(h["syms"]))) if h and h["stage"] == "fills" else 0.0
+            text += "\n<i>⏳ История за 3 месяца подгружается из Binance%s — итоги дополнятся.</i>" % (
+                " (%d%%)" % round(100 * done) if done else "")
+        buttons = [[{"text": "🔄 Обновить", "callback_data": "res:r"}]]
+        if edit_id:
+            try:
+                self.tg.edit(self.chat, edit_id, text, buttons)
+            except Exception as e:
+                self.err("edit", e)
+            return
+        self.say(text, quiet=True, buttons=buttons)
+        self.journal("results", trades=len(rows))
+
+    def watch_step(self):
+        """The prove's own watch while the Boss answers (map section 7 item 198): the positions read and their stages
+        called as the unit calls them - no chat read, no view, no record."""
+        self.bg_left = 0
+        for name, f in (("sync", self.sync), ("poll", self.poll), ("blind", self.check_blind),
+                        ("brackets", self.refresh_brackets), ("alarms", self.check_alarms), ("tend", self.tend),
+                        ("flush", self.flush), ("dead-man", self.ping)):
+            try:
+                f()
+            except Exception as e:
+                self.err(name, e)
 
 
 class KeyRefused(Exception):
@@ -1663,7 +3050,7 @@ def mode_secrets(tty=None, etc=ETC, uid=0):
     its form, three times at most, written once by exclusive create, 0600; one already in place and of its form is
     kept. Printed: written, kept or skipped, and the bytes - never a value."""
     tty = tty or Tty()
-    tty.say("Сторож · ТЗ-55: учётные данные. Ввод скрыт; ничего из введённого не попадает ни в журнал, ни в отчёт.")
+    tty.say("Сторож · ТЗ-66: учётные данные. Ввод скрыт; ничего из введённого не попадает ни в журнал, ни в отчёт.")
     rc = 0
     for name, _form, required, prompt in CREDENTIALS:
         path = os.path.join(etc, name)
@@ -1733,10 +3120,10 @@ def mode_find_chat(tg=None, etc=ETC, wait_s=FIND_CHAT_S, uid=0, now=time.time, s
     return 0
 
 
-def see_text(pos, mmrs, th, target, profit_from, now, dead_man):
-    """What the guard sees, for the Boss to hold against his Binance app: its status card. Pure."""
-    return status_card(pos, mmrs, th, target, profit_from, now, now, False, True, dead_man) + \
-        "\n\nСовпадает с твоими позициями в Binance? Ответь «да» или «нет»."
+def see_text():
+    """The question under «Детали» at the prove. Pure."""
+    return ("☝️ Это «Детали» — твои позиции, как их видит сторож; стрелка ⌄ раскрывает подробности каждой.\n"
+            "Совпадает с твоими позициями в Binance? Ответь «да» или «нет».")
 
 
 SAMPLE_LONG = {"symbol": "SOLUSDT", "side": "LONG", "key": "SOLUSDT:LONG", "qty": 31.0, "mark": 200.01, "liq": 152.6,
@@ -1753,6 +3140,23 @@ def samples():
     t2, m2 = liq_push(SAMPLE_SHORT, 0.005, TARGET_PCT, 2)
     c2, b2 = liq_card(SAMPLE_SHORT, 0.005, TARGET_PCT, DEFAULT_THRESHOLDS, 2, "ring", (3.3, 5))
     return [("LONG", t1 + " (пример)", m1, c1, b1), ("SHORT", t2 + " (пример)", m2, c2, b2)]
+
+
+SAMPLE_TRADE = {"sym": "SOLUSDT", "side": "LONG", "lev": 5, "t0": 1795000000.0, "t1": 1795231800.0, "entry": 186.40,
+                "exit": 203.10, "qty": 31.0, "pnl": 517.7, "fee": 7.6, "funding": -3.1, "net": 507.0, "im": 1155.7,
+                "best": 205.80, "worst": 181.20, "min_dist": 19.4, "min_stage": 0, "adds": 1, "adds_down": 0,
+                "margin_adds": 0, "stop": True, "rule": 1, "liq": False, "approx": False}
+
+
+def samples3():
+    """The third version's examples G-LOOK shows besides: a position opened and a trade closed with its effect -
+    (card, buttons, effect). Pure."""
+    c1, _b = new_card(dict(SAMPLE_LONG, wallet=1240.1, im=1240.1, be=186.55), 0.01, DEFAULT_THRESHOLDS, 1795000000.0,
+                      (1, 3, 1), 4.6, {"balance": 12480.0, "free": 6210.0},
+                      ("stop", 178.0, 100.0 * (178.0 / SAMPLE_LONG["mark"] - 1)), None, True)
+    c2, win = close_card(SAMPLE_TRADE, (24, 15))
+    return [(c1.replace("🆕 ", "🆕 (пример) ", 1), None, None),
+            (c2.replace(" закрыта</b>", " закрыта</b> (пример)", 1), None, EFFECT_WIN if win else None)]
 
 
 def answer_of(updates, chat):
@@ -1828,6 +3232,27 @@ def mode_prove(net=None, etc=ETC, var=VAR, uid=0, now=time.time, sleep=time.slee
     br, e = tried("brackets", lambda: bn.brackets(sym))
     n = len((br[0] if isinstance(br, list) and br else br or {}).get("brackets") or []) if e is None else 0
     gate("G-BRACKET", e is None and n > 0, ("leverage brackets of one held symbol: %d" % n) if e is None else e)
+    acc, e = tried("account", lambda: account_of(bn.account()))
+    gate("G-ACCOUNT", e is None and acc is not None, "the account's totals served and parsed" if e is None and acc
+         else e or "a total missing")
+    orders, e = tried("orders", lambda: parse_orders(bn.algo_orders(), bn.open_orders()))
+    gate("G-ORDERS", e is None, ("open algo and plain orders served; stop and take-profit orders read %d" % len(orders))
+         if e is None else e)
+
+    def hist():
+        end = int(now() * 1000) + bn.offset_ms
+        fills = bn.user_trades(sym, end - WEEK_MS + 1, end)
+        inc = bn.income(end - WEEK_MS + 1, end, "REALIZED_PNL")
+        force = bn.force_orders(end - WEEK_MS + 1, end)
+        c = candles_of(bn.klines(sym), end)
+        path = adv3_path()
+        adv = load_adv3(path) if path else None
+        st = rule_state(adv, c, now()) if adv else None
+        assert adv is not None and st is not None, "ADV-3's file beside the guard or its state: absent"
+        return len(fills), len(inc), len(force), len(c)
+    hc, e = tried("history", hist)
+    gate("G-HIST", e is None, ("one symbol's fills of 7 days %d, realized PnL rows %d, liquidation orders %d, daily "
+                               "candles %d; ADV-3 loaded at its SHA-256 and its state read" % hc) if e is None else e)
     errs = []
     for name, app in [("main", po)] + [(s, apps[s]) for s in sides]:
         _v, e = tried("pushover", app.validate)
@@ -1837,21 +3262,34 @@ def mode_prove(net=None, etc=ETC, var=VAR, uid=0, now=time.time, sleep=time.slee
          else "; ".join(errs))
     me, e = tried("telegram", lambda: tg.call("getMe"))
     if e is None:
-        _s, e = tried("telegram", lambda: tg.send(creds["tg-chat"], "🛡 Сторож · проверка связи (ТЗ-55)."))
+        _s, e = tried("telegram", lambda: tg.send(creds["tg-chat"], "🛡 Сторож · проверка связи (ТЗ-66)."))
     gate("G-TG", e is None, "getMe and one message to the pinned chat" if e is None else e)
     chat = int(creds["tg-chat"])
     offset = [0]
+    watcher = [None]
 
-    def ask(text, wait=SEE_WAIT_S):
-        """(the Boss's yes or no or None, the seconds he took, an error): `text` sent, his answer read."""
-        _s, e = tried("telegram", lambda: tg.send(chat, text))
+    def watch():
+        """The positions read and their stages called through the waits - the unit is stopped (map section 7 item 198)."""
+        if watcher[0] is None and all(g["pass"] for g in gates):
+            watcher[0] = Guard(creds, net=net, now=now, var=var, uid=uid, notify=lambda _m: None, track=False)
+        if watcher[0] is not None:
+            watcher[0].watch_step()
+
+    def ask(text, wait=SEE_WAIT_S, sent=False):
+        """(the Boss's yes or no or None, the seconds he took, an error): `text` sent, unless `sent`, and his answer
+        read by short polls of PROVE_POLL_S, the positions watched between them. A wait is tested before each poll, so
+        an answer read in a poll begun before `wait` is taken - up to `wait` and PROVE_POLL_S."""
+        e = None
+        if not sent:
+            _s, e = tried("telegram", lambda: tg.send(chat, text))
         said, t0 = None, now()
         while e is None and said is None and now() - t0 < wait:
             keep_alive()
-            ups, e2 = tried("telegram", lambda: tg.call("getUpdates", offset=offset[0], timeout=LONG_POLL_S,
+            watch()
+            ups, e2 = tried("telegram", lambda: tg.call("getUpdates", offset=offset[0], timeout=PROVE_POLL_S,
                                                         allowed_updates=["message", "callback_query"]))
             if e2 is not None:
-                sleep(5)
+                sleep(PROVE_POLL_S)
                 continue
             if ups:
                 offset[0] = ups[-1]["update_id"] + 1
@@ -1867,11 +3305,16 @@ def mode_prove(net=None, etc=ETC, var=VAR, uid=0, now=time.time, sleep=time.slee
         except (OSError, ValueError):
             st = {}
         th, target, profit_from = settings_of(st if isinstance(st, dict) else {})
-        said, took, e = ask(see_text(pos, {}, th, target, profit_from, now(), "hc-url" in creds)) if e is None \
-            else (None, 0, e)
-        gate("G-SEE", said is True, e or ("the Boss answered yes to the list of %d positions after %d s" % (
-            len(pos), took) if said is True else "the Boss answered no" if said is False
-            else "no answer in %d s" % SEE_WAIT_S))
+        msgs = details_messages(pos, {}, th, target, now(), orders=orders, account=acc)
+        for k, text in enumerate(msgs):
+            _s, e = tried("telegram", lambda: tg.send(chat, text, True, details_buttons(pos, {}, target)
+                                                      if k == len(msgs) - 1 else None))
+            if e is not None:
+                break
+        said, took, e = ask(see_text(), sent=False) if e is None else (None, 0, e)
+        gate("G-SEE", said is True, e or ("the Boss answered yes to «Детали» of %d positions in %d messages after %d s"
+                                          % (len(pos), len(msgs), took) if said is True else "the Boss answered no"
+                                          if said is False else "no answer in %d s" % SEE_WAIT_S))
     if all(g["pass"] for g in gates):
         errs = []
         for side, title, text, card, buttons in samples():
@@ -1883,24 +3326,35 @@ def mode_prove(net=None, etc=ETC, var=VAR, uid=0, now=time.time, sleep=time.slee
                 _s, e = tried("telegram", lambda: tg.send(chat, card, False, buttons))
             if e is not None:
                 errs.append(e)
-        said, took, e = ask("☝️ Два примера сигналов — 🟢 лонг и 🔴 шорт: здесь и на экране блокировки (Pushover). "
-                            "Цвета видны, всё читается? Ответь «да» или «нет».") if not errs else (None, 0, errs[0])
-        gate("G-LOOK", said is True, e or ("two examples through %d side applications; the Boss answered yes after "
-                                           "%d s" % (len(sides), took) if said is True else "the Boss answered no"
+        for card, buttons, effect in ([] if errs else samples3()):
+            _s, e = tried("telegram", lambda: tg.send(chat, card, False, buttons, effect))
+            if e is not None and effect:
+                _s, e = tried("telegram", lambda: tg.send(chat, card, False, buttons))
+            if e is not None:
+                errs.append(e)
+        said, took, e = ask("☝️ Примеры: 🟢 лонг и 🔴 шорт — здесь и на экране блокировки (Pushover); 🆕 новая позиция "
+                            "и ✅ закрытая сделка с салютом 🎉. Цвета видны, стрелка ⌄ раскрывает подробности, всё "
+                            "читается? Ответь «да» или «нет».") if not errs else (None, 0, errs[0])
+        gate("G-LOOK", said is True, e or ("four examples, two through %d side applications; the Boss answered yes "
+                                           "after %d s" % (len(sides), took) if said is True else "the Boss answered no"
                                            if said is False else "no answer in %d s" % SEE_WAIT_S))
     if all(g["pass"] for g in gates):
         tried("telegram", lambda: tg.call("getUpdates", offset=offset[0], timeout=0,
                                           allowed_updates=["message", "callback_query"]))
-        r, e = tried("alarm", lambda: po.send("🛡 Сторож · проверка звонка (ТЗ-55)",
+        r, e = tried("alarm", lambda: po.send("🛡 Сторож · проверка звонка (ТЗ-66)",
                                                "Нажми «Подтвердить» — так проверяется, что звонок будит тебя.", 2,
                                                TEST_EXPIRE_S, SOUND["test"]))
         acked, waited = False, 0
         if e is None:
             tried("telegram", lambda: tg.send(creds["tg-chat"], "🔔 Сейчас зазвонит Pushover — нажми «Подтвердить»."))
-            t0 = now()
+            t0 = last = now()
             while now() - t0 < TEST_WAIT_S:
-                sleep(RECEIPT_EVERY_S)
+                sleep(PROVE_POLL_S)
                 keep_alive()
+                watch()
+                if now() - last < RECEIPT_EVERY_S:
+                    continue
+                last = now()
                 d, e2 = tried("receipt", lambda: po.receipt(r))
                 if e2 is None and d.get("acknowledged") == 1:
                     acked = True
@@ -1937,7 +3391,8 @@ def mode_status(var=VAR):
         st = json.load(fh)
     keys = ("at", "started", "last_ok", "polls_ok", "polls_err", "positions", "with_liquidation", "watched", "engaged",
             "alarms_open", "side_apps", "blind", "key_ok", "key_checked", "dead_man", "outbox", "disk_faults",
-            "thresholds", "target", "profit_from", "pid")
+            "thresholds", "target", "profit_from", "pid", "version", "trades_open", "settling", "history_done",
+            "panel", "effects_ok", "adv3")
     out("STATUS " + "; ".join("%s %s" % (k, st.get(k)) for k in keys))
     jd = os.path.join(var, "journal")
     files = sorted(os.listdir(jd)) if os.path.isdir(jd) else []
@@ -1998,18 +3453,22 @@ def mode_serve(etc=ETC, var=VAR):
         out("SERVE refused: %s" % "; ".join(problems))
         return 2
     g = Guard(creds, var=var)
+    g.code = sha256_file(os.path.abspath(__file__))
     stop = []
     signal.signal(signal.SIGTERM, lambda *_a: stop.append(1))
-    g.journal("start", code=sha256_file(os.path.abspath(__file__)), thresholds=list(g.th), target=g.target,
+    g.journal("start", code=g.code, thresholds=list(g.th), target=g.target,
               profit_from=g.profit_from, dead_man=bool(g.hc), side_apps=[s for s in ("LONG", "SHORT")
-                                                                          if g.apps[s] is not g.po])
+                                                                          if g.apps[s] is not g.po],
+              adv3=g.adv is not None)
     try:
         g.check_key()
     except KeyRefused as e:
         return refuse(g, e)
     g.poll()
-    g.say("🛡 <b>Сторож запущен</b> · версия 2 · позиций %d · ключ %s" % (
-        len(g.positions), "только чтение ✓" if g.key_ok else "ещё не проверен"), quiet=True)
+    note = start_note(g.prev, g.code, g.now(), len(g.positions), g.key_ok)
+    if note:
+        g.say(note[0], quiet=note[1])
+    g.journal("start_note", said=bool(note))
     g.flush()
     g.save_state()
     g.notify("READY=1")
@@ -2026,6 +3485,12 @@ def mode_serve(etc=ETC, var=VAR):
             time.sleep(min(1.0, max(0.0, POLL_S - (time.monotonic() - t0))))
     g.journal("stop", polls_ok=g.polls_ok, polls_err=g.polls_err)
     g.save_state()
+    st = g.load_state()
+    st["stopped_at"] = utc(g.now())
+    try:
+        replace_private(os.path.join(var, "state.json"), (json.dumps(st, sort_keys=True) + "\n").encode(), g.uid)
+    except OSError:
+        g.disk_faults += 1
     out("SERVE stop on SIGTERM")
     return 0
 
@@ -2065,6 +3530,9 @@ class FakeNet:
         self.tg_edits, self.tg_answers, self.next_id = [], [], 100
         self.answer, self.look = "Да", "да"
         self.now = time.time
+        # the third version's reads (TZ-66)
+        self.algo, self.plain, self.fills, self.incomes, self.force, self.pins = [], [], [], [], [], []
+        self.effect_refused, self.tg_calls = False, []
 
     def call(self, host, method, path, body=None, headers=()):
         h = dict(headers)
@@ -2077,6 +3545,19 @@ class FakeNet:
         if host in (FAPI, SAPI):
             if u.path == "/fapi/v1/time":
                 return 200, json.dumps({"serverTime": int(self.now() * 1000)}).encode()
+            if u.path == "/fapi/v1/klines":
+                assert "X-MBX-APIKEY" not in h and q["interval"] == ["1d"], "klines: unsigned, daily"
+                end = int(self.now() // 86400) * 86400
+                rows = []
+                for k in range(int(q["limit"][0])):
+                    o = (end - (int(q["limit"][0]) - k) * 86400) * 1000
+                    c = 100.0 + 10.0 * math.sin(k / 9.0) + k * 0.05
+                    rows.append([o, str(c - 0.5), str(c + 2.0), str(c - 2.5), str(c), "1", o + 86399999])
+                rows.append([end * 1000, "1", "2", "0.5", "1.5", "1", end * 1000 + 86399999])
+                return 200, json.dumps(rows).encode()
+            if u.path == "/fapi/v1/ticker/price":
+                assert "X-MBX-APIKEY" not in h, "a price: unsigned"
+                return 200, json.dumps({"symbol": q["symbol"][0], "price": "600.0"}).encode()
             assert h.get("X-MBX-APIKEY") == self.key, "a signed request without the key"
             raw, sig = u.query.rsplit("&signature=", 1)
             want = hmac.new(self.secret.encode(), raw.encode(), hashlib.sha256).hexdigest()
@@ -2088,6 +3569,22 @@ class FakeNet:
                 if u.path.startswith("/fapi/v3") and not self.v3:
                     return 404, b"<html>404</html>"
                 return 200, json.dumps(self.positions).encode()
+            if host == FAPI and u.path == "/fapi/v3/account":
+                return 200, json.dumps({"totalMarginBalance": "12480.5", "availableBalance": "6210.0",
+                                        "totalWalletBalance": "11000.0", "totalUnrealizedProfit": "1480.5"}).encode()
+            if host == FAPI and u.path == "/fapi/v1/openAlgoOrders":
+                return 200, json.dumps(self.algo).encode()
+            if host == FAPI and u.path == "/fapi/v1/openOrders":
+                return 200, json.dumps(self.plain).encode()
+            if host == FAPI and u.path in ("/fapi/v1/userTrades", "/fapi/v1/income", "/fapi/v1/forceOrders"):
+                lo, hi = int(q["startTime"][0]), int(q["endTime"][0])
+                assert u.path == "/fapi/v1/income" or hi - lo <= WEEK_MS, "a window over seven days"
+                src_ = {"/fapi/v1/userTrades": self.fills, "/fapi/v1/income": self.incomes,
+                        "/fapi/v1/forceOrders": self.force}[u.path]
+                rows = [r for r in src_ if lo <= r["time"] <= hi
+                        and ("symbol" not in q or r.get("symbol") == q["symbol"][0])
+                        and ("incomeType" not in q or r.get("incomeType") == q["incomeType"][0])]
+                return 200, json.dumps(sorted(rows, key=lambda r: r["time"])[:int(q["limit"][0])]).encode()
             if host == FAPI and u.path == "/fapi/v1/leverageBracket":
                 return 200, json.dumps({"symbol": q["symbol"][0], "brackets": [
                     {"bracket": 1, "notionalFloor": 0, "notionalCap": 50000, "maintMarginRatio": 0.01, "cum": 0},
@@ -2118,6 +3615,12 @@ class FakeNet:
             p = json.loads(body.decode())
             if meth == "getMe":
                 return 200, b'{"ok":true,"result":{"id":1,"is_bot":true}}'
+            self.tg_calls.append(meth)
+            if meth in ("pinChatMessage", "unpinChatMessage"):
+                self.pins.append((meth, p["message_id"]))
+                return 200, b'{"ok":true,"result":true}'
+            if meth == "sendMessage" and p.get("message_effect_id") and self.effect_refused:
+                return 400, b'{"ok":false,"description":"Bad Request: EFFECT_ID_INVALID"}'
             if meth == "sendMessage":
                 self.tg_sent.append(p)
                 said = self.look if "Цвета видны" in p["text"] else self.answer
@@ -2335,10 +3838,15 @@ def mode_selftest():
         y = ps[0]
         lc, lb = liq_card(dict(y, liq=1615.0), 0.01, 5.0, (4.0, 2.5, 1.5), 3, "ring", (3.3, 5))
         check(lc.startswith("🔴 <b>YFI · SHORT ×10</b>") and "Последний рубеж — ступень 3 из 3" in lc and "Добавь" in lc
-              and "↘ <i>5 мин назад 3,3%</i>" in lc and lb[0][0]["url"] == BINANCE_URL % "YFIUSDT"
-              and lb[1][0]["callback_data"] == "eng:YFIUSDT:SHORT", "a short's liquidation card: %r" % lc)
+              and "↘ <i>5 мин назад 3,3%</i>" in lc and lb[0][0]["copy_text"]["text"].isdigit()
+              and lb[1][0]["callback_data"] == "eng:YFIUSDT:SHORT" and "url" not in json.dumps(lb)
+              and lc.split("\n")[3].startswith("➕ Добавь <b>"), "a short's liquidation card: the margin its fourth line, "
+                                                                 "a copy button, no link: %r" % lc)
         ec, eb = liq_card(dict(y, liq=1615.0), 0.01, 5.0, (4.0, 2.5, 1.5), 3, "engaged", None, 1.8e9)
-        check("Ты в деле" in ec and len(eb) == 1, "the engaged card keeps the link alone")
+        check("Ты в деле" in ec and len(eb) == 1 and "copy_text" in eb[0][0], "the engaged card keeps the copy button")
+        xc, xb = liq_card(dict(y, liq=1640.0), 0.01, 5.0, (4.0, 2.5, 1.5), 2, "eased", None)
+        check("Опасность миновала" in xc and xc.split("\n")[3].startswith("➕ Добавь <b>") and len(xb) == 1
+              and "copy_text" in xb[0][0], "the danger over and the liquidation short of the target: the margin kept")
         tt, tm = liq_push(dict(y, liq=1640.0), 0.01, 5.0, 2)
         check(tt == "🔴 YFI SHORT · 🚨 до ликвидации 2,7%" and "Подтвердить" in tm and "Добавь <b>" in tm, "a push: %r" % tt)
         b = dict(ps[1], liq=None, mark=96400.0)
@@ -2438,7 +3946,8 @@ def mode_selftest():
         check(mode_prove(fn, etc, var, uid, lambda: clock[0], ack_later, code="c" * 64) == 0
               and json.load(open(os.path.join(var, "prove.json")))["gates"][-1]["detail"] == "the dead-man's ping answered OK"
               and fn.count.get(HC, 0) >= n_hc + 2, "the dead-man kept quiet through the waits and pinged last")
-        check(any("YFI" in m["text"] and "Совпадает" in m["text"] for m in fn.tg_sent), "the list shown")
+        check(any("YFI" in m["text"] and "📋 <b>Детали</b>" in m["text"] and "<blockquote expandable>" in m["text"]
+                  for m in fn.tg_sent) and any("Совпадает" in m["text"] for m in fn.tg_sent), "«Детали» shown, then asked")
         fn.answer = "нет"
         check(mode_prove(fn, etc, var, uid, lambda: clock[0], ack_later, code="c" * 64) == 4,
               "prove fails where the Boss answers no")
@@ -2463,6 +3972,7 @@ def mode_selftest():
         creds, _p = read_credentials(etc, uid)
         notes = []
         g = Guard(creds, net=fn, now=lambda: clock[0], var=var, uid=uid, notify=notes.append)
+        g.panel_on = False          # the second version's scenario, unchanged; the panel has its own below
         key = "YFIUSDT:SHORT"
 
         def at(*liqs, btc=None):
@@ -2747,6 +4257,292 @@ def mode_selftest():
                                                      ("a", "203.0.113.7")]) == {"t": 1, "c": 1, "a": 1},
               "scan: a token, the chat id and an address found, a longer address not")
         check(mode_scan([clean, dirty], etc, uid, ["203.0.113.7"]) == 4, "scan: a dirty file fails G-PRINT")
+        # -- the third version (TZ-66): its pure functions ---------------------------------------------------------
+        check([npos(0), npos(1), npos(3), npos(11), npos(22), ntrades(5)] ==
+              ["позиций нет", "1 позиция", "3 позиции", "11 позиций", "22 позиции", "5 сделок"], "Russian counts")
+        check([dur(59), dur(3600), dur(3660 * 5), dur(86400 * 2 + 3600 * 5)] == ["1 мин", "1 ч", "5 ч 5 мин", "2 д 5 ч"],
+              "spans in words")
+
+        def F(t, side, q, px, pnl=0.0, fee=0.1, ps="BOTH", oid=None, asset="USDT", sym="XMRUSDT"):
+            F.n += 1
+            return {"symbol": sym, "side": side, "positionSide": ps, "qty": str(q), "price": str(px), "realizedPnl": str(pnl),
+                    "commission": str(fee), "commissionAsset": asset, "time": int(t * 1000), "id": F.n,
+                    "orderId": oid or F.n}
+        F.n = 0
+        tr1, st1 = trips_of("XMRUSDT", [F(10, "BUY", 1, 100), F(20, "BUY", 1, 90), F(30, "SELL", 2, 110, 30.0)],
+                            {"BOTH": 0.0})
+        check(len(tr1) == 1 and tr1[0]["side"] == "LONG" and abs(tr1[0]["entry"] - 95.0) < 1e-9
+              and tr1[0]["exit"] == 110.0 and tr1[0]["pnl"] == 30.0 and tr1[0]["adds"] == 1 and tr1[0]["adds_down"] == 1
+              and abs(tr1[0]["fee"] - 0.3) < 1e-9 and tr1[0]["t0"] == 10 and tr1[0]["t1"] == 30 and st1 == {"BOTH": 0.0},
+              "a long's round trip with an add in loss: %r" % tr1)
+        tr7, _s = trips_of("XMRUSDT", [F(10, "BUY", 1, 100, oid=500), F(10.1, "BUY", 1, 99, oid=500),
+                                       F(10.2, "BUY", 1, 98, oid=500), F(30, "SELL", 3, 110, 33.0)], {"BOTH": 0.0})
+        check(len(tr7) == 1 and tr7[0]["adds"] == 0 and tr7[0]["adds_down"] == 0 and abs(tr7[0]["entry"] - 99.0) < 1e-9,
+              "one order in three fills: one entry, no add: %r" % tr7)
+        tr2, _s = trips_of("XMRUSDT", [F(10, "BUY", 2, 100), F(20, "SELL", 5, 110, 20.0, 0.5), F(30, "BUY", 3, 100, 30.0)],
+                           {"BOTH": 0.0})
+        check([(x["side"], x["pnl"], round(x["fee"], 9), x["entry"], x["exit"]) for x in tr2] ==
+              [("LONG", 20.0, 0.3, 100.0, 110.0), ("SHORT", 30.0, 0.4, 110.0, 100.0)], "a flip split by quantity: %r" % tr2)
+        tr3, st3 = trips_of("XMRUSDT", [F(10, "SELL", 1, 105, 5.0)], {"BOTH": 1.0})
+        check(tr3 == [] and st3 == {"BOTH": 2.0}, "a trip begun before the fills is not a trip")
+        tr4, _s = trips_of("XMRUSDT", [F(10, "BUY", 1, 100)], {"BOTH": 0.0})
+        check(tr4 == [], "the closing fill not yet listed: no trip")
+        tr5, _s = trips_of("XMRUSDT", [F(10, "BUY", 1, 100, ps="LONG"), F(11, "SELL", 2, 50, ps="SHORT"),
+                                       F(20, "SELL", 1, 120, 20.0, ps="LONG"), F(21, "BUY", 2, 40, 20.0, ps="SHORT")],
+                           {"LONG": 0.0, "SHORT": 0.0})
+        check(sorted((x["side"], x["pnl"]) for x in tr5) == [("LONG", 20.0), ("SHORT", 20.0)], "hedge mode's two books")
+        tr6, _s = trips_of("XMRUSDT", [F(10, "BUY", 1, 100, asset="BNB", fee=0.001),
+                                       F(20, "SELL", 1, 101, 1.0, oid=777, fee=0.001, asset="BNB")], {"BOTH": 0.0},
+                           {777}, {"BNB": 600.0})
+        check(tr6[0]["liq"] and tr6[0]["approx"] and abs(tr6[0]["fee"] - 1.2) < 1e-9, "a fee in BNB converted, a liquidation")
+        check(abs(funding_for({"sym": "XMRUSDT", "t0": 10, "t1": 30}, [
+            {"symbol": "XMRUSDT", "incomeType": "FUNDING_FEE", "income": "-1.5", "time": 20000},
+            {"symbol": "XMRUSDT", "incomeType": "FUNDING_FEE", "income": "-9", "time": 40000},
+            {"symbol": "BTCUSDT", "incomeType": "FUNDING_FEE", "income": "-9", "time": 20000}]) + 1.5) < 1e-12,
+              "funding inside the trip, of its symbol")
+        lo, hi = wilson(5, 10)
+        check(abs(lo - 23.659) < 0.01 and abs(hi - 76.341) < 0.01 and wilson(0, 0) is None
+              and abs(wilson(2, 10)[0] - 5.668) < 0.01 and abs(wilson(2, 10)[1] - 50.984) < 0.01, "Wilson's interval")
+        check(spark([1, 1, 1]) == "▁▅█" and len(spark(list(range(50)))) == 12 and spark([]) == "", "the line")
+        mk = lambda net, **k: dict({"sym": "XMRUSDT", "side": "LONG", "t0": 0.0, "t1": 3600.0, "net": net, "pnl": net,
+                                    "fee": 1.0, "funding": 0.0}, **k)
+        rec = [mk(-100, adds_down=1, t1=36000.0) for _k in range(5)] + [mk(80, t1=3600.0) for _k in range(5)] + \
+              [mk(-50, liq=True)]
+        fs = facts_of(rec)
+        check(fs[0].startswith("Ликвидаций: 1") and any(f.startswith("Доборы в минус: 5 сделок, итог −500") for f in fs)
+              and any("в 10,0 раза дольше" in f for f in fs) and len(fs) == 3, "the facts: %r" % fs)
+        rt = results_text(rec, 1.8e9)
+        check(wellformed(rt) and "Успешных <b>45%</b> (5 из 11)" in rt and "<pre>" in rt and "мало для выводов" in rt
+              and rt.count("<blockquote expandable>") == 2, "«Итоги»: %r" % rt[:200])
+        check("Закрытых сделок пока нет" in results_text([], 1.8e9), "«Итоги» with no trade")
+        ords = parse_orders([{"algoStatus": "NEW", "orderType": "STOP_MARKET", "symbol": "XMRUSDT", "side": "SELL",
+                              "positionSide": "BOTH", "triggerPrice": "300"},
+                             {"algoStatus": "NEW", "orderType": "TAKE_PROFIT_MARKET", "symbol": "XMRUSDT", "side": "SELL",
+                              "positionSide": "BOTH", "triggerPrice": "400"},
+                             {"algoStatus": "NEW", "orderType": "STOP_MARKET", "symbol": "XMRUSDT", "side": "BUY",
+                              "positionSide": "BOTH", "triggerPrice": "380"}],
+                            [{"type": "LIMIT", "reduceOnly": True, "symbol": "XMRUSDT", "side": "SELL", "price": "390",
+                              "positionSide": "BOTH"}, {"type": "LIMIT", "reduceOnly": False, "symbol": "XMRUSDT",
+                                                        "side": "SELL", "price": "350", "positionSide": "BOTH"}])
+        px = {"symbol": "XMRUSDT", "side": "LONG", "mark": 331.4, "liq": 316.47}
+        stp, tpp = order_view(ords, px)
+        check(len(ords) == 4 and stp[1] == 300.0 and tpp[1] == 390.0, "the nearest stop and take-profit of the long")
+        check("⚠️ за ликвидацией" in orders_line(stp, tpp, 316.47, "LONG") and "Стоп: <b>нет</b>" in
+              orders_line(None, None, 316.47, "LONG"), "a stop beyond the liquidation flagged")
+        adv = load_adv3(adv3_path())
+        now_ms = int(1.8e12)
+        fk = FakeNet("k", "s")
+        fk.now = lambda: 1.8e9
+        cs = candles_of(json.loads(fk.call(FAPI, "GET", "/fapi/v1/klines?symbol=XMRUSDT&interval=1d&limit=250")[1]),
+                        now_ms)
+        rs = rule_state(adv, cs, 1.8e9)
+        check(len(cs) == 250 and rs is not None and rs[0] in (-1, 0, 1) and -4 <= rs[1] <= 4 and rs[2] == 1 and rs[3] > 0,
+              "ADV-3's state by its own functions, the open candle left out: %r" % (rs,))
+        check(rule_line((1, 3, 1), "SHORT") == "🧭 ADV-3: LONG (+3) — против правила · 1/5", "ADV-3's line")
+        check(start_note({}, "c1", 1000.0, 2, True) == ("🛡 <b>Сторож обновлён</b> · версия 3 · 2 позиции · ключ только "
+                                                         "чтение ✓", True)
+              and start_note({"code": "c1", "stopped_at": utc(970.0), "at": utc(965.0)}, "c1", 1000.0, 2, True) is None
+              and start_note({"code": "c1", "stopped_at": None, "at": utc(900.0)}, "c1", 1000.0, 1, True)[1] is True
+              and start_note({"code": "c1", "stopped_at": None, "at": utc(100.0)}, "c1", 1000.0, 1, True)[1] is False,
+              "the start's word: silent after a clean restart, quiet where the code changed, loud after 5 min blind")
+        yp = dict(ps[0], wallet=3990.5, im=3990.5, be=1640.0, ps="BOTH", amt=-25.0)
+        check(morning_text([yp], (5.0, 3.0, 1.5), False, 0) == "🛡 <b>Сторож активен</b> · 1 позиция · Всё под контролем ♻️"
+              and "⚠️ YFI у ликвидации" in morning_text([dict(yp, liq=1640.0)], (5.0, 3.0, 1.5), False, 0)
+              and morning_text([], DEFAULT_THRESHOLDS, False, 0).endswith("позиций нет · Всё под контролем ♻️")
+              and "не видит" in morning_text([yp], DEFAULT_THRESHOLDS, True, 4), "the morning's line")
+        many = [dict(yp, symbol="C%dUSDT" % k, key="C%dUSDT:SHORT" % k) for k in range(6)]
+        dm = details_messages(many, {}, (5.0, 3.0, 1.5), 5.0, 1.8e9, limit=1500)
+        check(len(dm) >= 2 and sum(m.count("<blockquote expandable>") for m in dm) == 6 and all(len(m) <= 1500 for m in dm)
+              and dm[0].startswith("📋 <b>Детали</b>"), "«Детали» split into whole cards: %d messages" % len(dm))
+        db = details_buttons([dict(yp, liq=1640.0)], {"YFIUSDT": 0.01}, 5.0)
+        check(db[0][0]["copy_text"]["text"].isdigit() and db[-1][0]["callback_data"] == "det:r", "«Детали»' buttons")
+        v3texts = dm + [results_text(rec, 1.8e9), new_card(yp, 0.01, (5.0, 3.0, 1.5), 1.8e9, (1, 3, 1), 4.0,
+                                                           {"balance": 1e4, "free": 5e3}, stp, tpp, True)[0],
+                        change_card(yp, "add", {"last_add_down": True}, 25, 30, 1646.5, 1630.0),
+                        change_card(yp, "reduce", {"last_realized": 120.0}, 25, 20, 1646.5, 1646.5),
+                        change_card(yp, "margin", {}, 25, 25, 1646.5, 1646.5, 1700.0, 3990.5),
+                        close_card(SAMPLE_TRADE, (3, 2))[0], panel_text([yp], 1.8e9, DEFAULT_THRESHOLDS, False),
+                        settings_card((4.0, 2.5, 1.5), 5.0, 7.0, True)] + [s[0] for s in samples3()]
+        check(all(wellformed(x) and len(x) <= 4000 for x in v3texts), "the third version's texts well formed")
+        # -- the third version: its flows -----------------------------------------------------------------------------
+        var3, clock3 = os.path.join(root, "var3"), [1796361300.0]      # 2026-12-04 05:15 UTC, 09:15 in Batumi
+        fn3 = FakeNet(vals["binance-key"], vals["binance-secret"])
+        fn3.now = lambda: clock3[0]
+        base = {"symbol": "XMRUSDT", "positionSide": "BOTH", "positionAmt": "55", "markPrice": "331.40",
+                "liquidationPrice": "316.47", "notional": "18227", "isolatedWallet": "2883", "entryPrice": "366.36",
+                "unRealizedProfit": "-1923", "positionInitialMargin": "2604", "breakEvenPrice": "366.8"}
+        fn3.positions = [base]
+        g3 = Guard(creds, net=fn3, now=lambda: clock3[0], var=var3, uid=uid, notify=lambda _m: None)
+        g3.code = "v3" * 32
+
+        def run3(k=1, dt_=5.0):
+            for _k in range(k):
+                clock3[0] += dt_
+                g3.cycle()
+        run3()
+        check(g3.open_trades["XMRUSDT:LONG"]["adopted"] and g3.open_trades["XMRUSDT:LONG"]["t0"] is None
+              and not any("🆕" in m["text"] for m in fn3.tg_sent), "the first start adopts the open position in silence")
+        check(fn3.pins and fn3.pins[0][0] == "pinChatMessage" and any(m["text"].startswith("🛡 Сторож · 1 позиция")
+                                                                       for m in fn3.tg_sent), "the panel made and pinned")
+        n_tg = len(fn3.tg_sent)
+        sol = {"symbol": "SOLUSDT", "positionSide": "BOTH", "positionAmt": "31", "markPrice": "200.01",
+               "liquidationPrice": "152.6", "notional": "6200.31", "isolatedWallet": "1240.1", "entryPrice": "186.40",
+               "unRealizedProfit": "421.91", "positionInitialMargin": "1240.06", "breakEvenPrice": "186.5"}
+        fn3.positions = [base, sol]
+        t_open = clock3[0] + 5
+        fn3.fills.append(F(t_open - 2, "BUY", 31, 186.40, 0.0, 2.9, sym="SOLUSDT"))
+        run3()
+        newc = [m for m in fn3.tg_sent[n_tg:] if m["text"].startswith("🆕")]
+        check(len(newc) == 1 and "SOL · LONG ×5" in newc[0]["text"] and newc[0]["disable_notification"] is False
+              and isinstance(g3.open_trades["SOLUSDT:LONG"]["card"], int)
+              and not g3.open_trades["SOLUSDT:LONG"]["adopted"], "a new position told with its card")
+        fn3.algo = [{"algoStatus": "NEW", "orderType": "STOP_MARKET", "symbol": "SOLUSDT", "side": "SELL",
+                     "positionSide": "BOTH", "triggerPrice": "178"}]
+        e0 = len(fn3.tg_edits)
+        run3(13)
+        check(g3.open_trades["SOLUSDT:LONG"]["stop"] is True and any("🛑 Стоп 178,00" in x["text"]
+                                                                       for x in fn3.tg_edits[e0:]),
+              "its stop read and shown on its live card")
+        n_tg = len(fn3.tg_sent)
+        fn3.positions = [base, dict(sol, positionAmt="41", notional="8200", entryPrice="190.0", markPrice="195.0")]
+        fn3.fills.append(F(clock3[0] + 3, "BUY", 10, 195.0, 0.0, 1.0, sym="SOLUSDT"))
+        run3()
+        fn3.positions = [dict(base, isolatedWallet="3383", liquidationPrice="307.4"),
+                         dict(sol, positionAmt="41", notional="8200", entryPrice="190.0", markPrice="195.0")]
+        run3()
+        quiet = [m for m in fn3.tg_sent[n_tg:] if m["disable_notification"]]
+        check(any("Добор SOL" in m["text"] for m in quiet) and any("ликвидация отодвинута" in m["text"] for m in quiet)
+              and not any("Маржа XMR" in m["text"] for m in quiet)
+              and g3.open_trades["SOLUSDT:LONG"]["adds"] == 1 and g3.open_trades["XMRUSDT:LONG"]["margin_adds"] == 1,
+              "an add told quietly; margin added to a watched position told once, by its watch")
+        n_tg = len(fn3.tg_sent)
+        fn3.positions = [dict(base, isolatedWallet="3383", liquidationPrice="307.4")]
+        t_close = clock3[0] + 2
+        run3()
+        check("SOLUSDT:LONG" in g3.open_trades and not g3.settling, "absent from one read: not yet closed")
+        run3()
+        check(g3.settling and g3.settling[0]["key"] == "SOLUSDT:LONG", "closed after two reads without it")
+        run3(3)
+        check(g3.settling and g3.settling[0]["tries"] >= 1, "the closing fill not yet listed: read again")
+        fn3.fills.append(F(t_close, "SELL", 41, 210.0, 820.0, 4.2, sym="SOLUSDT"))
+        fn3.incomes.append({"symbol": "SOLUSDT", "incomeType": "FUNDING_FEE", "income": "-3.25", "asset": "USDT",
+                            "time": int((t_close - 1) * 1000), "tranId": 1})
+        run3(8, 10.0)
+        rows = [json.loads(x) for x in open(os.path.join(var3, "trades.jsonl"), encoding="utf-8")]
+        closed = [m for m in fn3.tg_sent[n_tg:] if "SOL · LONG" in m["text"] and "закрыта" in m["text"]]
+        check(len(rows) == 1 and abs(rows[0]["net"] - (820.0 - 8.1 + -3.25)) < 1e-6 and rows[0]["stop"] is True
+              and rows[0]["adds"] == 1 and rows[0]["src"] == "live" and not g3.settling, "the trade settled: %r" % rows)
+        check(len(closed) == 1 and closed[0].get("message_effect_id") == EFFECT_WIN and "✅" in closed[0]["text"],
+              "its card, with the effect on a gain")
+        fn3.effect_refused = True
+        fn3.positions = [dict(base, isolatedWallet="3383", liquidationPrice="307.4"), sol]
+        run3()
+        fn3.fills.append(F(clock3[0] - 1, "BUY", 31, 186.40, 0.0, 2.9, sym="SOLUSDT"))
+        fn3.positions = [dict(base, isolatedWallet="3383", liquidationPrice="307.4")]
+        run3(2)
+        fn3.fills.append(F(clock3[0], "SELL", 31, 200.0, 421.0, 2.9, sym="SOLUSDT"))
+        run3(8, 10.0)
+        check(g3.effects_ok is False and sum("закрыта" in m["text"] for m in fn3.tg_sent) == 2,
+              "an effect refused: the card sent without it, no effect after")
+        check(plain_buttons([[{"text": "a", "copy_text": {"text": "1"}, "style": "success"}],
+                             [{"text": "b", "callback_data": "x", "style": "primary"}]]) ==
+              [[{"text": "b", "callback_data": "x"}]] and plain_buttons([[{"text": "a", "copy_text": {"text": "1"}}]])
+              is None, "the second version's buttons, for a Telegram that refuses the new kinds")
+        real_b = fn3.call
+
+        def no_style(host, method, path, body=None, headers=()):
+            if host == TG and path.endswith("/sendMessage") and b'"style"' in (body or b""):
+                return 400, b'{"ok":false,"description":"Bad Request: can\'t parse inline keyboard button"}'
+            return real_b(host, method, path, body, headers)
+        fn3.call = no_style
+        g3.say("тревога", buttons=[[{"text": "📋 1", "copy_text": {"text": "1"}, "style": "success"}],
+                                   [{"text": "✋", "callback_data": "eng:X:LONG", "style": "primary"}]])
+        n_tg = len(fn3.tg_sent)
+        g3.flush()
+        fn3.call = real_b
+        check(len(fn3.tg_sent) == n_tg + 1 and fn3.tg_sent[-1]["reply_markup"]["inline_keyboard"] ==
+              [[{"text": "✋", "callback_data": "eng:X:LONG"}]], "an alarm's card goes with plain buttons where colours fail")
+        # «Детали», «Итоги», their refresh, from his chat alone
+        n_tg, e0 = len(fn3.tg_sent), len(fn3.tg_edits)
+        fn3.updates = [{"update_id": 900, "message": {"text": "Детали", "chat": {"id": 4242, "type": "private"}}},
+                       {"update_id": 901, "message": {"text": "Итоги", "chat": {"id": 4242, "type": "private"}}}]
+        run3()
+        det = [m for m in fn3.tg_sent[n_tg:] if m["text"].startswith("📋 <b>Детали</b>")]
+        res = [m for m in fn3.tg_sent[n_tg:] if m["text"].startswith("📊 <b>Итоги</b>")]
+        check(len(det) == 1 and "XMR · LONG ×7" in det[0]["text"] and "<blockquote expandable>" in det[0]["text"]
+              and det[0]["reply_markup"]["inline_keyboard"][-1][0]["callback_data"] == "det:r" and g3.details_ids,
+              "«Детали»: the head, a card, the buttons")
+        check(len(res) == 1 and "2 сделки" in res[0]["text"] and res[0]["reply_markup"]["inline_keyboard"][0][0][
+            "callback_data"] == "res:r", "«Итоги» from the record")
+        fn3.updates = [{"update_id": 902, "callback_query": {"id": "d1", "from": {"id": 4242}, "data": "det:r",
+                                                             "message": {"chat": {"id": 4242}, "message_id": 5}}},
+                       {"update_id": 903, "callback_query": {"id": "d2", "from": {"id": 4242}, "data": "res:r",
+                                                             "message": {"chat": {"id": 4242}, "message_id": 77}}}]
+        run3()
+        check(any(x["message_id"] == g3.details_ids[0] and "Детали" in x["text"] for x in fn3.tg_edits[e0:])
+              and any(x["message_id"] == 77 and "Итоги" in x["text"] for x in fn3.tg_edits[e0:])
+              and len([a for a in fn3.tg_answers if a["text"] == "🔄 Обновлено"]) == 2, "both refreshed in place")
+        # the history: three months of fills, funding and liquidations, written once
+        past = clock3[0] - 40 * 86400
+        fn3.fills += [F(past, "SELL", 2, 50.0, 0.0, 0.1, sym="LINKUSDT", oid=500),
+                      F(past + 7200, "BUY", 2, 45.0, 10.0, 0.1, sym="LINKUSDT", oid=501)]
+        fn3.incomes += [{"symbol": "LINKUSDT", "incomeType": "REALIZED_PNL", "income": "10", "asset": "USDT",
+                         "time": int((past + 7200) * 1000), "tranId": 7}]
+        fn3.incomes += [{"symbol": "SOLUSDT", "incomeType": "REALIZED_PNL", "income": "820", "asset": "USDT",
+                         "time": int(t_close * 1000), "tranId": 8}]
+        fn3.force.append({"orderId": 501, "symbol": "LINKUSDT", "time": int((past + 7200) * 1000)})
+        g3.history_done, g3.hist_job = None, None
+        for _k in range(80):
+            run3(1, 10.0)
+            if g3.history_done:
+                break
+        hist = [json.loads(x) for x in open(os.path.join(var3, "trades.jsonl"), encoding="utf-8")
+                if json.loads(x).get("src") == "history"]
+        check(g3.history_done and any(h["sym"] == "LINKUSDT" and h["side"] == "SHORT" and h["liq"] and h["rule"] in
+                                      (-1, 0, 1) for h in hist), "the history read once: %r" % hist)
+        rows3 = [json.loads(x) for x in open(os.path.join(var3, "trades.jsonl"), encoding="utf-8")]
+        check(sum(1 for r in rows3 if r["sym"] == "SOLUSDT") == 2 and not any(h["sym"] == "SOLUSDT" for h in hist),
+              "the history writes no trade the record holds already")
+        # the morning at 10:00 in Batumi, once
+        n_tg = len(fn3.tg_sent)
+        clock3[0] = 1796364000.0 - 10          # 05:59:50 UTC, 09:59:50 in Batumi
+        run3(1, 5.0)
+        check(not any("Сторож активен" in m["text"] for m in fn3.tg_sent[n_tg:]), "not before 10:00")
+        run3(4, 5.0)
+        run3(4, 5.0)
+        mor = [m for m in fn3.tg_sent[n_tg:] if "Сторож активен" in m["text"]]
+        check(len(mor) == 1 and mor[0]["disable_notification"] is True and mor[0]["text"] ==
+              "🛡 <b>Сторож активен</b> · 1 позиция · Всё под контролем ♻️", "10:00: «Сторож активен», once, quiet")
+        g3.save_state()
+        st3 = json.load(open(os.path.join(var3, "state.json")))
+        check(st3["version"] == 3 and st3["adv3"] is True and st3["morning_day"] and st3["panel_id"] and st3["history_done"]
+              and st3["trades_open"] == 1 and st3["effects_ok"] is False, "the third version's state kept")
+        # the panel edited at most a minute apart; gone in Telegram, turned off
+        e0 = len(fn3.tg_edits)
+        g3.panel_t = clock3[0]
+        run3(2, 5.0)
+        check(len([x for x in fn3.tg_edits[e0:] if x["message_id"] == g3.panel_id]) == 0, "no edit within a minute")
+        run3(1, 60.0)
+        check(len([x for x in fn3.tg_edits[e0:] if x["message_id"] == g3.panel_id]) == 1, "an edit after it")
+        real3 = fn3.call
+
+        def gone(host, method, path, body=None, headers=()):
+            if host == TG and path.endswith("/editMessageText"):
+                return 400, b'{"ok":false,"description":"Bad Request: message to edit not found"}'
+            return real3(host, method, path, body, headers)
+        fn3.call = gone
+        fn3.positions = [dict(base, markPrice="333.0")]
+        run3(1, 61.0)
+        fn3.call = real3
+        check(g3.panel_on is False and g3.panel_id is None, "a panel deleted in Telegram turns the panel off")
+        # the prove watches the positions while the Boss answers (map section 7 item 198)
+        fn.perms, fn.down = FakeNet("k", "s").perms, set()
+        fn.positions = [dict(raw[0], liquidationPrice="1630.0")]
+        p0 = len(fn.pushes)
+        check(mode_prove(fn, etc, var, uid, lambda: clock[0], ack_later, code="c" * 64) == 0
+              and any("до ликвидации" in x["title"] and x["priority"] == "2" for x in fn.pushes[p0:]),
+              "the prove's waits call a stage of the positions it reads")
+        fn.positions = raw
     finally:
         shutil.rmtree(root, ignore_errors=True)
     check(not os.path.exists(root), "the self-test's tree removed")
