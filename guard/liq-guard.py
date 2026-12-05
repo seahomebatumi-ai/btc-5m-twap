@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""liq-guard.py - the liquidation guard, its third version (TZ-66, refined by TZ-68; TZ-55's second, CANON PART VII): the Boss's Binance
+"""liq-guard.py - the liquidation guard, its third version (TZ-66, refined by TZ-68 and TZ-69; TZ-55's second, CANON PART VII): the Boss's Binance
 USD-M futures positions read every five seconds through a key that can read and nothing else. Since TZ-66 each position
 is followed from its opening to its close - told when opened, added to, cut or given margin, and closed with its result
 after fees and funding, read from Binance's own fills - into a record with three months of history, «Итоги»; «Детали»
@@ -501,12 +501,16 @@ class Telegram:
             raise Refused(TG, status, doc.get("description") if isinstance(doc, dict) else "%d bytes" % len(data))
         return doc["result"]
 
-    def send(self, chat, text, quiet=False, buttons=None, effect=None):
-        """A message in HTML; with `buttons`, an inline keyboard of them, else the chat's own keyboard; with `effect`,
-        Telegram's animated effect of that id."""
+    def send(self, chat, text, quiet=False, buttons=None, effect=None, keyboard=True):
+        """A message in HTML; with `buttons`, an inline keyboard of them, else the chat's own keyboard - but none where
+        `keyboard` is False: Telegram edits no message that carries a reply keyboard, so a message the guard edits
+        later is sent without it (TZ-69); with `effect`, Telegram's animated effect of that id."""
         params = dict(chat_id=int(chat), text=text[:4000], parse_mode="HTML", disable_notification=bool(quiet),
-                      link_preview_options={"is_disabled": True},
-                      reply_markup={"inline_keyboard": buttons} if buttons else KEYBOARD)
+                      link_preview_options={"is_disabled": True})
+        if buttons:
+            params["reply_markup"] = {"inline_keyboard": buttons}
+        elif keyboard:
+            params["reply_markup"] = KEYBOARD
         if effect:
             params["message_effect_id"] = str(effect)
         return self.call("sendMessage", **params)
@@ -1976,8 +1980,9 @@ class Guard:
             try:
                 if m["to"] == "tg":
                     tg_sent += 1
+                    kb = not (m.get("card") or m.get("newcard") or m.get("details") is not None)
                     try:
-                        r = self.tg.send(self.chat, m["text"], m["quiet"], m["buttons"], m.get("effect"))
+                        r = self.tg.send(self.chat, m["text"], m["quiet"], m["buttons"], m.get("effect"), kb)
                     except Refused as e:
                         if m.get("effect") and "effect" in str(e.words).lower():
                             self.effects_ok, m["effect"] = False, None
@@ -1987,7 +1992,7 @@ class Guard:
                             self.journal("buttons_refused", words=str(e.words)[:120])
                         else:
                             raise
-                        r = self.tg.send(self.chat, m["text"], m["quiet"], m["buttons"], m.get("effect"))
+                        r = self.tg.send(self.chat, m["text"], m["quiet"], m["buttons"], m.get("effect"), kb)
                     if m.get("card") and isinstance(r, dict) and m["card"][0] in self.watch:
                         w = self.watch[m["card"][0]]
                         w["card"], w["lvl"], w["t_edit"] = r.get("message_id"), m["card"][1], self.now()
@@ -2963,7 +2968,9 @@ class Guard:
 
     def panel(self):
         """The pinned panel: made and pinned once, then edited at most every PANEL_S - its first line is what the
-        pinned bar shows. A panel Telegram no longer has turns it off: «Панель вкл» makes it again."""
+        pinned bar shows; sent without the reply keyboard, so that Telegram lets it be edited (TZ-69). A panel Telegram
+        cannot edit - one the running code sent with that keyboard - is unpinned and made again at the next pass; a
+        panel Telegram no longer has turns it off: «Панель вкл» makes it again."""
         t = self.now()
         if not self.panel_on or t - self.panel_t < PANEL_S:
             return
@@ -2971,7 +2978,7 @@ class Guard:
         text = panel_text(self.positions, t, self.th, self.blind, self.ranges)
         try:
             if self.panel_id is None:
-                r = self.tg.send(self.chat, text, quiet=True)
+                r = self.tg.send(self.chat, text, quiet=True, keyboard=False)
                 self.panel_id = r.get("message_id") if isinstance(r, dict) else None
                 if self.panel_id:
                     self.tg.pin(self.chat, self.panel_id)
@@ -2982,7 +2989,15 @@ class Guard:
             self.panel_last = text
         except Exception as e:
             self.err("panel", e)
-            if isinstance(e, Refused) and "not found" in str(e.words):
+            if isinstance(e, Refused) and "can't be edited" in str(e.words) and self.panel_id:
+                try:
+                    self.tg.call("unpinChatMessage", chat_id=self.chat, message_id=int(self.panel_id))
+                except Exception as e2:
+                    self.err("unpin", e2)
+                self.panel_id, self.panel_t, self.panel_last = None, 0.0, None
+                self.journal("panel", remade=True)
+                self.next_state = 0.0
+            elif isinstance(e, Refused) and "not found" in str(e.words):
                 self.panel_on, self.panel_id = False, None
                 self.journal("panel", gone=True)
                 self.next_state = 0.0
@@ -3574,7 +3589,7 @@ class FakeNet:
                                                      "enableSpotAndMarginTrading": False,
                                                      "enablePortfolioMarginTrading": False, "createTime": 1}
         self.pushes, self.receipts, self.tg_sent, self.updates, self.v3 = [], {}, [], [], True
-        self.tg_edits, self.tg_answers, self.next_id = [], [], 100
+        self.tg_edits, self.tg_answers, self.next_id, self.kb_ids = [], [], 100, set()
         self.answer, self.look = "Да", "да"
         self.now = time.time
         # the third version's reads (TZ-66)
@@ -3678,8 +3693,12 @@ class FakeNet:
                     self.updates.append({"update_id": n, "message": {"text": said,
                                                                     "chat": {"id": p["chat_id"], "type": "private"}}})
                 self.next_id += 1
+                if "keyboard" in (p.get("reply_markup") or {}):
+                    self.kb_ids.add(self.next_id)
                 return 200, json.dumps({"ok": True, "result": {"message_id": self.next_id}}).encode()
             if meth == "editMessageText":
+                if p["message_id"] in self.kb_ids:
+                    return 400, b'{"ok":false,"description":"Bad Request: message can\'t be edited"}'
                 self.tg_edits.append(p)
                 return 200, b'{"ok":true,"result":true}'
             if meth == "answerCallbackQuery":
@@ -4615,6 +4634,21 @@ def mode_selftest():
         check(len([x for x in fn3.tg_edits[e0:] if x["message_id"] == g3.panel_id]) == 0, "no edit within a minute")
         run3(1, 60.0)
         check(len([x for x in fn3.tg_edits[e0:] if x["message_id"] == g3.panel_id]) == 1, "an edit after it")
+        old_p = g3.tg.send(g3.chat, "старая панель")["message_id"]
+        g3.panel_id, g3.panel_last, g3.panel_t = old_p, None, 0.0
+        fn3.positions = [dict(base, markPrice="331.0")]
+        run3(1, 60.0)
+        run3(1, 60.0)
+        check(g3.panel_id not in (None, old_p) and ("unpinChatMessage", old_p) in fn3.pins
+              and ("pinChatMessage", g3.panel_id) in fn3.pins and g3.panel_id not in fn3.kb_ids,
+              "a panel Telegram cannot edit - sent with the reply keyboard - unpinned, made again without it and pinned")
+        e1 = len(fn3.tg_edits)
+        fn3.positions = [dict(base, markPrice="332.0")]
+        run3(1, 60.0)
+        check(any(x["message_id"] == g3.panel_id for x in fn3.tg_edits[e1:]), "the new panel edited")
+        check(all("keyboard" not in (p.get("reply_markup") or {}) for p in fn3.tg_sent if p["text"].startswith("🆕"))
+              and any("keyboard" in (p.get("reply_markup") or {}) for p in fn3.tg_sent),
+              "a new position's card carries no reply keyboard, so its live edits land; replies keep it")
         real3 = fn3.call
 
         def gone(host, method, path, body=None, headers=()):
