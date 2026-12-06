@@ -20,14 +20,17 @@ lose more even were every resting bid to fill and every position to lose at once
                    of subaccount 1, each fill known by the venue's record of its order and the subaccount's positions
                    read again until they agree; positions settled, grouped into KM1's units, and KM1's reading at every
                    CHECK_EVERY units; reports and the one command that acts, «Стоп», in the Boss's pinned Telegram
-                   chat. It stops - every resting order of subaccount 1 cancelled and read gone, a stop record that
-                   holds across restarts and boots, exit 3 - on «Стоп», on its realized loss reaching its stop, on KM1
-                   reading NO EARN, on its money and the venue's cash apart RECON_STRIKES reads running with no record
-                   of the venue's new since the read before, on a fill, settlement or resting order not its own, on a
-                   fill of its that took liquidity, on a fill unconfirmed for PENDING_MAX_S, on its key refused, on the
-                   clock and on the disk floor. systemd's SIGTERM is read at the next safe point: every resting order
-                   of subaccount 1 cancelled and read gone, no stop record, exit 0; an unexpected error cancels them
-                   before it is raised.
+                   chat. Its money and the venue's cash apart at RECON_STRIKES reads, since the last that reconciled,
+                   with neither the venue's records nor the cash moved since the read before hold it - every resting
+                   order of subaccount 1 cancelled, none placed - until a read reconciles. It stops - every resting order of subaccount 1
+                   cancelled and read gone, a stop record that holds across restarts and boots, exit 3 - on «Стоп», on
+                   its realized loss reaching its stop, on KM1 reading NO EARN, on a hold of HOLD_MAX_S, on a fill,
+                   settlement or resting order not its own, on a fill of its that took liquidity, on a fill unconfirmed
+                   for PENDING_MAX_S, on its key refused, on the clock and on the disk floor. systemd's SIGTERM is read
+                   at the next safe point: every resting order of subaccount 1 cancelled and read gone, no stop record,
+                   exit 0; an unexpected error cancels them before it is raised. The location attestation's end is
+                   this key's read of it, or the attestation's reader's record where Kalshi refuses this key the read
+                   (TZ-71). The orders that can matter no more leave its memory; orders.jsonl keeps every line.
     host           KH: this host's identity - the Kalshi host and no other; exit 1 BLOCKED on FAIL
     find-chat      the bot's chat pinned: the one private chat that sent /start in its last day of updates
     ready          G-READY: the account and the bot read; exit 4 on FAIL
@@ -37,7 +40,13 @@ lose more even were every resting bid to fill and every position to lose at once
                    final; then the unit's own loop with the bids resting, and the stop's drill: the Boss's «Стоп»,
                    every resting order of subaccount 1 cancelled, the stop record written; then every order's record
                    final, the fills confirmed and the cash reconciled. Its record is prove-N.json; exit 4 on FAIL
-    clear-stop     the stop record moved into the stop history, the chat's pending commands consumed: the one way
+    reprove        G-REPROVE (TZ-71): this code proved over KM1's own state before it serves it - Q1 to Q6 read; one
+                   scan placing at most PROVE_ORDERS bids through the unit's own order path, each read resting; a
+                   post-only bid at the favourite's ask refused; one bid cancelled by its id and read gone; the unit's
+                   own stop, every resting order of subaccount 1 cancelled and read gone, its stop record written;
+                   then every order's record final, the fills confirmed and the cash reconciled, at most
+                   REPROVE_READS reads. Its record is prove-N.json; exit 4 on FAIL
+    clear-stop    the stop record moved into the stop history, the chat's pending commands consumed: the one way
                    the unit starts again after a stop
     status         the unit's own records, counts and instants alone
     unit LABEL     the unit as systemd holds it: its file, its state, its exits
@@ -52,7 +61,9 @@ every lookup asks AF_INET, every socket is AF_INET, the audit hook refusing any 
 every cancel names subaccount 1 (map section 7 item 224). No mode prints the private key, the bot's token, an
 address, the chat's id, or more of the Key ID or an order's id than its first eight characters.
 
-Written for CryptoTZ/TZ-64-km1-unit.md. The TZ is the specification.
+Written for CryptoTZ/TZ-64-km1-unit.md; its second version for CryptoTZ/TZ-71-km1-v2.md - the reconciliation's lag,
+the hold, the scan's memory, the orders' memory, the attestation's reader and the reprove. The TZ is the
+specification.
 """
 
 import ast
@@ -77,6 +88,7 @@ import subprocess
 import sys
 import time
 import traceback
+import tracemalloc
 import types
 import urllib.parse
 from decimal import Decimal as D
@@ -100,6 +112,7 @@ K2_ETC = ("/etc/kalshi-bot/ed25519.key", "/etc/kalshi-bot/ed25519.pub", "/etc/ka
 PROTECTED = ("/var/lib/btc-recorder", "/var/lib/btc-rewardbook", "/var/lib/l1-bot", "/etc/l1-bot",
              "/var/lib/adv3-bot", "/etc/adv3-bot", "/var/lib/liq-guard", "/etc/liq-guard", "/var/lib/k2-bot",
              "/root/k2-bot-svc")
+ATTEST_FILE = "/var/lib/kalshi-attest/attest.json"   # the attestation's reader's record, read alone (TZ-71)
 
 FROZEN = {"tz58": ("tz58-kalshi-host.py", "8db15b719fe1fc8e0973761120e682ccdb00a7129de6c2f197d0e330eb43bd07"),
           "tz56": ("tz56-k0-favourite.py", "7241a14afe5bde0bdeed37fb17bb9a45d59cc88e83ac319789eebedc07b335db"),
@@ -124,8 +137,8 @@ K2_NAMES = ["ATTESTED", "ATTEST_MARGIN_S", "CAPTURE_MARK", "CENTICENT", "CLOSE_G
 class Paths:
     """Every path the unit reads or writes; the self-tests build one over a temporary tree."""
 
-    def __init__(self, etc=ETC, var=VAR, svc=SVC):
-        self.etc, self.var, self.svc = etc, var, svc
+    def __init__(self, etc=ETC, var=VAR, svc=SVC, attest=ATTEST_FILE):
+        self.etc, self.var, self.svc, self.attest = etc, var, svc, attest
         self.key, self.pub, self.keyid = etc + "/ed25519.key", etc + "/ed25519.pub", etc + "/key-id"
         self.token, self.chat = etc + "/telegram-token", etc + "/chat-id"
         self.state = var + "/state.json"
@@ -182,6 +195,13 @@ READS, READ_GAP_S = 30, 1.0              # the reads of an order, a fill and the
 LIST_GRACE_S = 30                        # an order younger than this missing from the resting orders is not yet gone
 PENDING_MAX_S = 600                      # a fill unconfirmed this long stops the unit
 RECON_TOL, RECON_STRIKES = Fr(1, 100), 3
+HOLD_MAX_S = 1800                        # a hold this long - its bids cancelled, none placed - stops it UNRECONCILED
+ATTEST_FRESH_S = 7200                    # the attestation's reader's record older than this is not read
+PRUNE_LOST_S = 86400                     # a lost order leaves memory this long after its window's end
+REPROVE_READS = 300                      # the reprove's reads of the ledger, BALANCE_GAP_S apart: Kalshi's settlement lag
+SCAN_PAGES, PAGE_MARKETS, PAGE_BYTES = 144, 1000, 1947118   # the listing of 2026-11-30 (map section 6): its pages
+SCAN_TEST_PAGES = 24                     # the self-test's pass: its candidates' share of memory, measured
+SCAN_PEAK_BOUND = 96000000               # bytes: the scan's pass over SCAN_PAGES with every market a candidate
 AUTH_STRIKES, CLOCK_STRIKES, CLOCK_SKEW_S = 3, 3, 5
 PROVE_ORDERS = 3                         # the prove's bids, each on a key of its own
 DRILL_WAIT_S = 1800                      # the Boss presses «Стоп» within 30 minutes
@@ -197,11 +217,11 @@ MODE = [None]
 REFUSED = []
 RESOLVED = set()
 COUNTS = {"lookups": 0, "requests": 0}
-NET = {"serve": (K_HOST, TG_HOST), "ready": (K_HOST, TG_HOST), "prove": (K_HOST, TG_HOST), "find-chat": (TG_HOST,),
-       "clear-stop": (TG_HOST,)}
+NET = {"serve": (K_HOST, TG_HOST), "ready": (K_HOST, TG_HOST), "prove": (K_HOST, TG_HOST),
+       "reprove": (K_HOST, TG_HOST), "find-chat": (TG_HOST,), "clear-stop": (TG_HOST,)}
 EXECS = {"unit": ("systemctl",)}
-SIGNING = ("serve", "ready", "prove")
-WRITERS = {"serve": "var", "prove": "var", "clear-stop": "var", "find-chat": "chat"}
+SIGNING = ("serve", "ready", "prove", "reprove")
+WRITERS = {"serve": "var", "prove": "var", "reprove": "var", "clear-stop": "var", "find-chat": "chat"}
 WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 CHANGE_EVENTS = ("os.remove", "os.rename", "os.rmdir", "os.mkdir", "os.truncate", "os.chmod", "os.chown",
                  "os.utime", "os.link", "os.symlink", "shutil.rmtree", "shutil.copyfile")
@@ -524,6 +544,13 @@ def window_end(m):
     return min(R.market_end(m) + R.LATE_S, R.iso_epoch(m["close_time"]) - R.CLOSE_GUARD_S)
 
 
+def cand_of(m):
+    """What place_pass reads of a candidate market, and all the scan keeps of it until its pass ends: its ticker, its
+    event, its series and its window's end - never the market's whole document (TZ-71; map section 7 item 238 (3)).
+    Pure but for K2's rules."""
+    return (m["ticker"], m["event_ticker"], sys.intern(k2().series_of(m)), window_end(m))
+
+
 def pre_ok(m):
     """The listing's quote a reason to read the market's book: two-sided, one side's bid at least PRE_LO. Pure."""
     R = k2()
@@ -568,6 +595,72 @@ def replay(lines):
             r = json.loads(ln)
             orders.setdefault(r["coid"], {}).update(r)
     return orders
+
+
+def final_empty(o):
+    """Whether an order of ours is final and took nothing: the venue never placed it, or it closed with no fill - no
+    later line of the unit's ever changes such an order. Pure but for K2's fx."""
+    st = o.get("status")
+    return st in NOT_PLACED or (st == "closed" and k2().fx(o.get("fill")) == Fr(0))
+
+
+def dead(o, now):
+    """Whether an order of ours can matter no more: final and empty with its window ended PENDING_MAX_S before now, or
+    lost - sent and never found - with its window ended PRUNE_LOST_S before now, when no fill of it can be listed. No
+    fill, cancel, key, reserve or reading reads it again. Pure but for K2's fx."""
+    w = o.get("wend")
+    if not isinstance(w, (int, float)):
+        return False
+    if final_empty(o):
+        return now > w + PENDING_MAX_S
+    return o.get("status") == "lost" and now > w + PRUNE_LOST_S
+
+
+def replay_file(path, now, every=5000):
+    """The unit's orders from orders.jsonl, read line by line: an order's later line replaces its fields; every
+    `every` lines and at the end the orders that can matter no more (dead) leave memory - a final, empty order once
+    seen dead, and every later line of it skipped, since none follows; a lost order only at the end, since a later line
+    may find it. Returns (orders, dropped). The memory it takes is the orders kept, not the file (TZ-71)."""
+    orders, gone, n = {}, set(), 0
+    if not os.path.exists(path):
+        return orders, 0
+    with open(path, encoding="utf-8") as fh:
+        for ln in fh:
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            c = r["coid"]
+            if c in gone:
+                continue
+            orders.setdefault(c, {}).update(r)
+            n += 1
+            if n % every == 0:
+                for c2 in [c2 for c2, o in orders.items() if final_empty(o) and dead(o, now)]:
+                    gone.add(c2)
+                    del orders[c2]
+    for c2 in [c2 for c2, o in orders.items() if dead(o, now)]:
+        gone.add(c2)
+        del orders[c2]
+    return orders, len(gone)
+
+
+def attest_of(doc, now):
+    """The location attestation's end from the attestation's reader's record (TZ-71): (end or None, what was read).
+    Its record written within ATTEST_FRESH_S, Kalshi's answer 200, its end a number - absent where the account never
+    attested. Pure."""
+    if not isinstance(doc, dict):
+        return None, "reader unread"
+    t = doc.get("t")
+    if not isinstance(t, (int, float)) or isinstance(t, bool) or not (0 <= now - t <= ATTEST_FRESH_S):
+        return None, "reader stale"
+    if doc.get("http") != 200:
+        return None, "reader refused %s" % doc.get("http")
+    exp = doc.get("exp")
+    if exp is None:
+        return None, "never attested"
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+        return None, "reader unread"
+    return exp, "reader"
 
 
 def key_state(orders):
@@ -632,7 +725,11 @@ class Unit:
         self.j = journal or journal_of(paths, clock)
         self.max_orders = max_orders
         self.st = R.load_json(paths.state) or {}
-        self.orders = replay((R.read_text(paths.orders, "") or "").split("\n"))
+        self.orders, self.pruned = replay_file(paths.orders, clock())
+        self.idx = collections.defaultdict(dict)         # a key's orders by client id, in order: key_state's (TZ-71)
+        for c, o in self.orders.items():
+            if o.get("key"):
+                self.idx[o["key"]][c] = None
         self.series = R.load_json(paths.series) or {}
         self.fills, self.settles, self.positions, self.resting = {}, {}, {}, {}
         self.balance = None
@@ -640,7 +737,7 @@ class Unit:
         self.hour = collections.Counter()
         self.placed_now = 0
         self.strikes = collections.Counter()
-        self.last_counts = None
+        self.last_counts, self.last_balance = None, None
         self.mismatch = {}
         self.stop_reason = None
         self.series_dirty = False
@@ -666,9 +763,26 @@ class Unit:
         rec.update(fields)
         self.R.append_order(self.paths, rec)
         self.orders.setdefault(coid, {}).update(rec)
+        if fields.get("key"):
+            self.idx[fields["key"]][coid] = None
 
     def by_key(self, key):
-        return [o for o in self.orders.values() if o.get("key") == key]
+        return [self.orders[c] for c in self.idx.get(key, ()) if c in self.orders]
+
+    def prune(self):
+        """The orders that can matter no more (dead) leave memory - orders.jsonl keeps every line (TZ-71)."""
+        now = self.clock()
+        gone = [c for c, o in self.orders.items() if dead(o, now)]
+        for c in gone:
+            o = self.orders.pop(c)
+            s = self.idx.get(o.get("key"))
+            if s is not None:
+                s.pop(c, None)
+                if not s:
+                    del self.idx[o["key"]]
+        if gone:
+            self.pruned += len(gone)
+            self.j.write("prune", n=len(gone), kept=len(self.orders))
 
     def ingested(self):
         """The fills ingested, by their order's id: [contracts, cost and fee] - computed again only once the fills,
@@ -855,6 +969,8 @@ class Unit:
     def place(self, key, ticker, event, series, wend, side, p, count, kind="bid", price=None):
         """One order: its series allowed, its window long enough, the ceiling - then its line written before it is
         sent, and its answer recorded before anything else. Returns what became of it."""
+        if self.st.get("hold") is not None:
+            return "hold"
         doc = self.series_doc(series)
         ok, why = self.R.series_allowed(doc, self.clock(), self.st.get("attest_exp"))
         if not ok:
@@ -941,6 +1057,8 @@ class Unit:
     # -- the book cycle: every resting bid at the best bid of others' orders, or cancelled ---------------------------
 
     def book_cycle(self):
+        if self.st.get("hold") is not None:
+            return                       # a hold places nothing: its bids were cancelled at its start
         live = [o for o in self.orders.values() if o.get("status") == "live" and o.get("kind") == "bid"]
         if not live:
             return
@@ -999,9 +1117,10 @@ class Unit:
                 n["window"] += 1
                 if pre_ok(m):
                     n["pre"] += 1
-                    cands[self.R.key_of(m)].append((rank(m["ticker"]), m))
-            self.between()
+                    cands[self.R.key_of(m)].append(cand_of(m))
             cursor = r.doc.get("cursor") or ""
+            r = m = None                 # the page leaves memory before the next is read (TZ-71)
+            self.between()
             if not cursor:
                 complete = True
                 break
@@ -1017,28 +1136,28 @@ class Unit:
         skip = {o["key"] for o in self.orders.values() if o.get("status") == "refused" and
                 o.get("scope") == "series-day"}
         plan = []
-        for key, ms in cands.items():
+        for key, cs in cands.items():
             if key in skip:
                 continue
             state, ticker, side, filled = key_state(self.by_key(key))
             if state == "occupied" or (state == "owned" and filled >= SIZE):
                 n["held"] += 1
                 continue
-            ms = sorted((x for x in ms if x[1]["ticker"] not in refused and
-                         (state == "free" or x[1]["ticker"] == ticker)), key=lambda x: x[0])
-            if ms:
-                plan.append((ms[0][0], key, state, side, filled, ms))
-        bk = self.books([m["ticker"] for *_a, ms in plan for _r, m in ms])
-        for _r0, key, state, side, filled, ms in sorted(plan, key=lambda x: x[0]):
+            cs = sorted(((rank(c[0]),) + c for c in cs if c[0] not in refused and
+                         (state == "free" or c[0] == ticker)), key=lambda x: x[0])
+            if cs:
+                plan.append((cs[0][0], key, state, side, filled, cs))
+        bk = self.books([c[1] for *_a, cs in plan for c in cs])
+        for _r0, key, state, side, filled, cs in sorted(plan, key=lambda x: x[0]):
             self.term_check()
             if state == "free" and self.max_orders is not None and self.placed_now >= self.max_orders:
                 break
-            for _r, m in ms:
-                t = target(bk[m["ticker"]]) if m["ticker"] in bk else None
+            for _r, ticker_, event, series, wend in cs:
+                t = target(bk[ticker_]) if ticker_ in bk else None
                 if t is None or (state == "owned" and t[0] != side):
                     continue
                 n["band"] += 1
-                what = self.place(key, m["ticker"], m["event_ticker"], self.R.series_of(m), window_end(m), t[0], t[1],
+                what = self.place(key, ticker_, event, series, wend, t[0], t[1],
                                   SIZE if state == "free" else SIZE - filled)
                 n["order:" + what.split(":")[0]] += 1
                 if state == "free" and what in ("live", "closed", "lost"):
@@ -1164,25 +1283,51 @@ class Unit:
                 self.agree("position " + t, (positions.get(t) or Fr(0)) == net.get(t, Fr(0)))
 
     def reconcile(self):
-        """The cash of subaccount SUB against B0 less OUT plus BACK, within the tolerance; a strike counts only while
-        the venue's fills and settlements stand unchanged since the read before - a lag clears itself, a deposit does
-        not (map section 7 item 226)."""
+        """The cash of subaccount SUB against B0 less OUT plus BACK, within the tolerance. A read apart strikes only
+        while both the venue's fills and settlements and the cash stand where they stood at the read before - records
+        or cash in motion are Kalshi's lag, which clears itself, as a deposit does not (map section 7 items 226 and
+        238 (2)). RECON_STRIKES such reads since the last that reconciled hold the unit - every resting order of
+        subaccount SUB cancelled, none placed - until a read reconciles; a hold of HOLD_MAX_S stops it UNRECONCILED
+        (TZ-71)."""
         if any(o.get("status") in ("sent", "unknown") for o in self.orders.values()):
             return
         self.balance = self.read_balance()
         ok, diff = self.R.recon_reading(self.balance, self.b0(), self.led(), len(self.fills) + len(self.settles))
         counts = (len(self.fills), len(self.settles))
         if ok is False:
-            strike = counts == self.last_counts
-            if strike:
+            still = counts == self.last_counts and self.balance == self.last_balance
+            if still:
                 self.strikes["recon"] += 1
-            self.j.write("recon", ok=False, diff=str(diff), strikes=self.strikes["recon"], lag=not strike)
-            if self.strikes["recon"] >= RECON_STRIKES:
-                raise Stop("UNRECONCILED", "the cash %s from the unit's money for %d reads" % (
-                    self.R.usd(diff, 4), RECON_STRIKES))
+            self.j.write("recon", ok=False, diff=str(diff), strikes=self.strikes["recon"], lag=not still)
+            if self.strikes["recon"] >= RECON_STRIKES and self.st.get("hold") is None:
+                self.hold(diff)
+            h = self.st.get("hold")
+            if h is not None and self.clock() - h["t"] >= HOLD_MAX_S:
+                raise Stop("UNRECONCILED", "the cash %s from the unit's money, held %d s" % (
+                    self.R.usd(diff, 4), round(self.clock() - h["t"])))
         elif ok:
             self.strikes["recon"] = 0
-        self.last_counts = counts
+            if self.st.get("hold") is not None:
+                self.unhold()
+        self.last_counts, self.last_balance = counts, self.balance
+
+    def hold(self, diff):
+        """The hold: every resting order of subaccount SUB cancelled, the hold recorded in the state, the Boss told -
+        no order is placed while it stands; the resting orders' records read as after a pause."""
+        r = self.k.call("DELETE", "/portfolio/events/orders", query={"subaccount": SUB})
+        self.st["hold"] = {"t": self.clock(), "diff": str(diff), "cancel_all": r.status}
+        self.j.write("hold", diff=str(diff), cancel_all=r.status)
+        self.save()
+        self.report("KM1 · пауза: баланс Kalshi расходится с учётом бота на %s $, и Kalshi три чтения не показывал "
+                    "ничего нового. Заявки сняты, новых нет; бот сверяется каждую минуту и продолжит сам, когда "
+                    "сойдётся. Не сойдётся за %d минут — остановится." % (self.R.usd_signed(diff, 4), HOLD_MAX_S // 60))
+
+    def unhold(self):
+        h = self.st.pop("hold")
+        self.j.write("unhold", s=round(self.clock() - h["t"], 1))
+        self.save()
+        self.report("KM1 · пауза снята: баланс сошёлся через %d с. Бот снова ставит заявки." % round(
+            self.clock() - h["t"]))
 
     def queue(self, resting):
         """The queue position of each resting order of ours, read once, at the first ledger read that lists it -
@@ -1222,6 +1367,7 @@ class Unit:
         self.positions = positions if positions is not None else self.positions
         self.queue(resting)
         self.reconcile()
+        self.prune()
         led = self.led()
         if led["realized"] >= self.ceil() - 1:
             raise Stop("LOSS", "the realized loss %s USD at its stop %s" % (self.R.usd(led["realized"]),
@@ -1253,14 +1399,17 @@ class Unit:
     # -- the attestation, the floor and the reports ----------------------------------------------------------------
 
     def attest_cycle(self):
-        """The location attestation's end as this key reads it: Sports, Elections and Entertainment while it holds
-        ATTEST_MARGIN_S ahead; a key that cannot read it, or an account that never attested, leaves them out."""
+        """The location attestation's end - the account's, which every key of it shares (Kalshi's changelog,
+        2026-08-16): as this key reads it where Kalshi answers, else as the attestation's reader wrote it within
+        ATTEST_FRESH_S (attest_of; TZ-71) - Sports, Elections and Entertainment while it holds ATTEST_MARGIN_S ahead;
+        neither read, or an account that never attested, and they are left out."""
         r = self.call("GET", "/api_keys")
         if r.status == 200 and isinstance(r.doc, dict):
             exp = r.doc.get("api_key_region_expiration_ts")
-            self.st["attest_exp"] = exp if isinstance(exp, (int, float)) else None
-        elif r.status in (401, 403, 404):
-            self.st["attest_exp"] = None
+            self.st["attest_exp"] = exp if isinstance(exp, (int, float)) and not isinstance(exp, bool) else None
+            self.st["attest_src"] = "key"
+        else:
+            self.st["attest_exp"], self.st["attest_src"] = attest_of(self.R.load_json(self.paths.attest), self.clock())
         self.st["attest_read"] = r.status
         exp, now = self.st.get("attest_exp"), self.clock()
         rem = self.st.setdefault("reminded", [])
@@ -1274,7 +1423,7 @@ class Unit:
                 rem.append(str(exp) + "/off")
                 self.report("KM1: подтверждение местоположения истекает — заявки на спорт, выборы и развлечения "
                             "сняты и не ставятся, пока вы его не обновите.")
-        self.j.write("attest", exp=exp, http=r.status)
+        self.j.write("attest", exp=exp, http=r.status, src=self.st.get("attest_src"))
 
     def health(self):
         avail = self.R.disk_available()
@@ -1312,8 +1461,10 @@ class Unit:
                  "Проверка: %s после %d единиц · EARN %s / NO EARN %s из %s" % (
                      rd.get("verdict"), rd.get("n", 0), (rd.get("earn") or "0")[:4].replace(".", ","),
                      (rd.get("no_earn") or "0")[:4].replace(".", ","), thr),
-                 "Сверка с балансом: %s" % ("да" if self.strikes["recon"] == 0 else "расходится, %d чтения" %
-                                           self.strikes["recon"]),
+                 "Сверка с балансом: %s" % (
+                     "пауза с %s UTC, заявки сняты" % R.utc(self.st["hold"]["t"])[11:16]
+                     if self.st.get("hold") is not None else "да" if self.strikes["recon"] == 0 else
+                     "расходится, %d чтения" % self.strikes["recon"]),
                  "Спорт, выборы, развлечения: %s" % (
                      "до %s UTC" % R.utc(exp - R.ATTEST_MARGIN_S)[:16].replace("T", " ")
                      if isinstance(exp, (int, float)) and self.clock() < exp - R.ATTEST_MARGIN_S else "пропускаются")]
@@ -1396,10 +1547,11 @@ class Unit:
         self.j.write("stop", **rec)
         self.stop_reason = reason
         self.save()
-        label = {"drill": "проверка кнопки «Стоп» пройдена", "Стоп": "кнопка «Стоп»"}.get(reason, reason)
+        label = {"drill": "проверка кнопки «Стоп» пройдена", "Стоп": "кнопка «Стоп»",
+                 "reprove": "проверка новой версии кода"}.get(reason, reason)
         self.report("KM1 остановлен: %s%s. Его заявки сняты; купленное держится до расчёта; новых заявок нет. Запуск "
-                    "снова — только на хосте.\n\n%s" % (label, (" — " + detail) if detail and reason != "drill" else
-                                                         "", self.status_text()))
+                    "снова — только на хосте.\n\n%s" % (label, (" — " + detail) if detail and reason not in (
+                        "drill", "reprove") else "", self.status_text()))
         return 3
 
     def resting_gone(self):
@@ -1671,12 +1823,12 @@ def cross_try(u, o, tries=2):
     return False, seen
 
 
-def final_reads(u, rec):
+def final_reads(u, rec, reads=READS):
     """After the drill: every order's record final, the fills and settlements ingested, the fills confirmed by the
-    orders' records and the positions, and the cash reconciled - at most READS reads BALANCE_GAP_S apart."""
+    orders' records and the positions, and the cash reconciled - at most `reads` reads BALANCE_GAP_S apart."""
     R = u.R
     start, ok_n, diff = u.st["start_ts"], None, None
-    for n in range(1, READS + 1):
+    for n in range(1, reads + 1):
         for c, o in list(u.orders.items()):
             if o.get("status") in ("live", "gone") and o.get("oid"):
                 f = u.find_order(o["ticker"], oid=o["oid"], reads=1)
@@ -1703,6 +1855,52 @@ def final_reads(u, rec):
     return ok_n is not None
 
 
+def order_path(u, rec, sleep):
+    """The order path, by the unit's own code: one pass of the scan placing at most PROVE_ORDERS bids on free keys -
+    G-POST; each read resting - G-REST; a post-only bid at the favourite's ask refused - G-CROSS; one bid cancelled by
+    its id and read gone, its record final - G-CANCEL. The prove's and the reprove's, one implementation."""
+    R = u.R
+    n0 = set(u.orders)
+    u.scan_pass()
+    bids = [o for c, o in u.orders.items() if c not in n0 and o.get("kind") == "bid" and
+            o.get("status") in OPEN + ("closed",)]
+    live = [o for o in bids if o["status"] == "live"]
+    rec["bids"] = [{x: o.get(x) for x in ("ticker", "side", "price", "count", "status", "series", "category")}
+                   for o in bids]
+    rec["G-POST"] = bool(live)
+    for o in bids:
+        out("PROVE bid on %s %s at %s: %s" % (o["ticker"], o["side"], o["price"], o["status"]))
+    listed = None
+    if live:
+        for n in range(1, READS + 1):
+            resting = u.read_resting() or {}
+            if all(o["oid"] in resting for o in live):
+                listed = n
+                break
+            sleep(READ_GAP_S)
+    rec["rest_reads"], rec["G-REST"] = listed, listed is not None
+    if rec["G-REST"]:
+        rec["G-CROSS"], rec["cross"] = cross_try(u, live[0])
+        o = live[0]
+        red = u.cancel(o, "prove") if u.orders[o["coid"]]["status"] == "live" else None
+        gone = final = None
+        if red is not None:
+            for n in range(1, READS + 1):
+                if o["oid"] not in (u.read_resting() or {o["oid"]: 1}):
+                    gone = n
+                    break
+                sleep(READ_GAP_S)
+            for n in range(1, READS + 1):
+                fo = u.find_order(o["ticker"], oid=o["oid"], reads=1)
+                if fo is not None and fo.get("status") != "resting" and R.fr(fo.get("fill_count_fp")) == \
+                        R.fx(o["count"]) - red:
+                    final = n
+                    break
+                sleep(READ_GAP_S)
+        rec["cancel"] = {"reduced": None if red is None else str(red), "gone_reads": gone, "final_reads": final}
+        rec["G-CANCEL"] = red is not None and gone is not None and final is not None
+
+
 def prove_flow(paths, k, tg, K, T, clock=time.time, sleep=time.sleep, drill_wait=DRILL_WAIT_S):
     """G-PROVE: G-READY; Telegram; the state begun; one scan by the unit's own code placing at most PROVE_ORDERS bids
     - G-POST; each read resting - G-REST; a post-only bid at the favourite's ask refused - G-CROSS; one bid cancelled
@@ -1727,43 +1925,7 @@ def prove_flow(paths, k, tg, K, T, clock=time.time, sleep=time.sleep, drill_wait
     u.st["tg_offset"] = None
     try:
         u.load_venue()
-        u.scan_pass()
-        bids = [o for o in u.orders.values() if o.get("kind") == "bid" and o.get("status") in OPEN + ("closed",)]
-        live = [o for o in bids if o["status"] == "live"]
-        rec["bids"] = [{x: o.get(x) for x in ("ticker", "side", "price", "count", "status", "series", "category")}
-                       for o in bids]
-        rec["G-POST"] = bool(live)
-        for o in bids:
-            out("PROVE bid on %s %s at %s: %s" % (o["ticker"], o["side"], o["price"], o["status"]))
-        listed = None
-        if live:
-            for n in range(1, READS + 1):
-                resting = u.read_resting() or {}
-                if all(o["oid"] in resting for o in live):
-                    listed = n
-                    break
-                sleep(READ_GAP_S)
-        rec["rest_reads"], rec["G-REST"] = listed, listed is not None
-        if rec["G-REST"]:
-            rec["G-CROSS"], rec["cross"] = cross_try(u, live[0])
-            o = live[0]
-            red = u.cancel(o, "prove") if u.orders[o["coid"]]["status"] == "live" else None
-            gone = final = None
-            if red is not None:
-                for n in range(1, READS + 1):
-                    if o["oid"] not in (u.read_resting() or {o["oid"]: 1}):
-                        gone = n
-                        break
-                    sleep(READ_GAP_S)
-                for n in range(1, READS + 1):
-                    fo = u.find_order(o["ticker"], oid=o["oid"], reads=1)
-                    if fo is not None and fo.get("status") != "resting" and R.fr(fo.get("fill_count_fp")) == \
-                            R.fx(o["count"]) - red:
-                        final = n
-                        break
-                    sleep(READ_GAP_S)
-            rec["cancel"] = {"reduced": None if red is None else str(red), "gone_reads": gone, "final_reads": final}
-            rec["G-CANCEL"] = red is not None and gone is not None and final is not None
+        order_path(u, rec, sleep)
         u.save()
         stop_ok, t_ask, asked = False, clock(), False
         if all(rec.get(g) for g in ("G-POST", "G-REST", "G-CROSS", "G-CANCEL")):
@@ -1835,6 +1997,87 @@ def mode_prove(paths=P, transport=None, tg_transport=None, clock=time.time, slee
     return 0 if rec.get("pass") else 4
 
 
+def reprove_flow(paths, k, tg, K, T, clock=time.time, sleep=time.sleep):
+    """G-REPROVE (TZ-71): this code proved over KM1's own state before it serves it, the state, its orders and its
+    reading carried on. Q1 to Q6 read; the order path by the unit's own code - G-POST, G-REST, G-CROSS, G-CANCEL
+    (order_path); the unit's own stop - every resting order of subaccount SUB cancelled and read gone, its stop record
+    written - G-STOP; then every order's record final, the fills confirmed and the cash reconciled, at most
+    REPROVE_READS reads BALANCE_GAP_S apart - G-LEDGER. Its stop is the same code «Стоп» runs, which TZ-64's drill
+    proved on the Boss's press; its trigger, the chat's poll, this code leaves unchanged. Returns the record."""
+    R = k2()
+    rec = {"code_sha256": code_sha(), "t": clock(), "kind": "reprove"}
+    st = R.load_json(paths.state) or {}
+    prior = [r for r in (R.load_json(p_) or {} for p_ in R.prove_paths(paths))
+             if r.get("pass") is True and r.get("code_sha256") != rec["code_sha256"]]
+    sx = k.call("GET", "/exchange/status")
+    sb = k.call("GET", "/portfolio/subaccounts/balances")
+    rows = sb.doc.get("subaccount_balances") if sb.status == 200 and isinstance(sb.doc, dict) else None
+    subs = sorted({x.get("subaccount_number") for x in rows if isinstance(x, dict)}) if isinstance(rows, list) else None
+    try:
+        bot = bool(tg.call("getMe").get("is_bot"))
+    except R.TgError:
+        bot = False
+    checks = {"Q1 the exchange trading": sx.status == 200 and isinstance(sx.doc, dict) and
+              sx.doc.get("trading_active") is True,
+              "Q2 this key restricted to subaccount %d: Kalshi's listing of subaccount balances holds its rows alone"
+              % SUB: subs == [SUB],
+              "Q3 the unit's state: its start, B0 and ceiling": isinstance(st.get("start_ts"), int) and
+              bool(st.get("b0")) and bool(st.get("ceil")),
+              "Q4 a prove of an earlier code of KM1's read PASS": bool(prior),
+              "Q5 no stop record stands": R.stop_record(paths) is None,
+              "Q6 the bot answers, its chat pinned": bot}
+    rec["checks"], rec["prior"] = dict(checks), sorted({r.get("code_sha256") for r in prior})
+    if not print_checks("G-REPROVE Q", checks):
+        rec["pass"] = False
+        return rec
+    u = Unit(paths, k, tg, T, clock=clock, sleep=sleep, max_orders=PROVE_ORDERS)
+    try:
+        u.load_venue()
+        order_path(u, rec, sleep)
+        u.save()
+        u.stop("reprove", "the reprove's own stop")
+        sr = R.stop_record(paths) or {}
+        rec["G-STOP"] = sr.get("reason") == "reprove" and sr.get("cancel_all") == 204 and sr.get(
+            "resting_gone") is not None
+        rec["G-LEDGER"] = rec["G-STOP"] and final_reads(u, rec, REPROVE_READS)
+    except Stop as s_:
+        rec["stop"] = "%s %s" % (s_.reason, s_.detail)
+        u.stop(s_.reason, s_.detail)
+        rec["G-STOP"], rec["G-LEDGER"] = False, False
+    u.save()
+    rec["ledger"] = {"orders": len(u.orders), "pruned": u.pruned, "fills": len(u.fills),
+                     "settlements": len(u.settles), "at_risk": str(u.at_risk())}
+    rec["pass"] = all(rec.get(g) for g in ("G-POST", "G-REST", "G-CROSS", "G-CANCEL", "G-STOP", "G-LEDGER"))
+    return rec
+
+
+def mode_reprove(paths=P, transport=None, tg_transport=None, clock=time.time, sleep=time.sleep):
+    ok, checks = assert_kalshi_host() if transport is None else (True, {})
+    assert ok, "BLOCKED: not the Kalshi host"
+    R = k2()
+    R.floors() if transport is None else None
+    K, T, k, tg = open_venue(paths, transport, tg_transport)
+    if R.proved(paths, code_sha()):
+        out("G-REPROVE read PASS for this code already: not run again")
+        return 0
+    try:
+        rec = reprove_flow(paths, k, tg, K, T, clock=clock, sleep=sleep)
+    except Exception:                    # no bid of the reprove's left resting on an error
+        k.call("DELETE", "/portfolio/events/orders", query={"subaccount": SUB})
+        raise
+    n = len(R.prove_paths(paths)) + 1
+    R.write_private(os.path.join(paths.var, "prove-%d.json" % n), (json.dumps(rec, sort_keys=True, indent=1,
+                                                                               default=str) + "\n").encode())
+    for g in ("G-POST", "G-REST", "G-CROSS", "G-CANCEL", "G-STOP", "G-LEDGER"):
+        out("%s %s" % (g, "PASS" if rec.get(g) else "FAIL"))
+    out("REPROVE record prove-%d.json: prior %s; bids %s; cross %s; cancel %s; final reads %s, the cash less the "
+        "unit's money %s; ledger %s" % (n, [x[:12] for x in rec.get("prior", [])], rec.get("bids"), rec.get("cross"),
+                                        rec.get("cancel"), rec.get("final_reads"), rec.get("diff"),
+                                        rec.get("ledger")))
+    out("G-REPROVE %s" % ("PASS" if rec.get("pass") else "FAIL"))
+    return 0 if rec.get("pass") else 4
+
+
 def clear_stop(paths, tg_transport=None):
     """The stop record moved into the stop history, and the chat's updates read past, so that the «Стоп» that made it
     is never read again."""
@@ -1858,17 +2101,33 @@ def clear_stop(paths, tg_transport=None):
     return 0
 
 
+def order_states(path):
+    """Each order's status, key, market, side and fill from orders.jsonl, read line by line - status's counts, every
+    order of the unit's record counted, its memory a few fields an order. Pure but for the file read."""
+    found = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.strip():
+                    r = json.loads(ln)
+                    d = found.setdefault(r["coid"], {})
+                    d.update({x: r[x] for x in ("status", "key", "ticker", "side", "fill") if x in r})
+    return found
+
+
 def mode_status(paths=P):
     R = k2()
     st = R.load_json(paths.state) or {}
-    orders = replay((R.read_text(paths.orders, "") or "").split("\n"))
+    orders = order_states(paths.orders)
     status = collections.Counter(o.get("status") for o in orders.values())
     keys = collections.Counter(key_state([o for o in orders.values() if o.get("key") == key])[0]
                                for key in {o.get("key") for o in orders.values()})
-    out("STATUS started %s; b0 %s; ceiling %s; orders %s; keys %s; scans %s; reading %s; attestation read %s; stop %s"
-        % (R.utc(st["start_ts"]) if st.get("start_ts") else "never", st.get("b0"), st.get("ceil"), dict(status),
-           dict(keys), st.get("scans"), st.get("reading"), st.get("attest_read"),
-           (R.stop_record(paths) or {}).get("reason")))
+    out("STATUS started %s; b0 %s; ceiling %s; orders %s; keys %s; scans %s; reading %s; attestation read %s, %s, "
+        "ends %s; hold %s; stop %s" % (R.utc(st["start_ts"]) if st.get("start_ts") else "never", st.get("b0"),
+                                      st.get("ceil"), dict(status), dict(keys), st.get("scans"), st.get("reading"),
+                                      st.get("attest_read"), st.get("attest_src"),
+                                      R.utc(st["attest_exp"]) if isinstance(st.get("attest_exp"), (int, float))
+                                      else None, st.get("hold"), (R.stop_record(paths) or {}).get("reason")))
     return 0
 
 
@@ -1957,6 +2216,7 @@ class KFake:
         self.lag, self.olag, self.slag, self.keys = lag, olag, slag, keys
         self.attest = int(clock()) + 7 * 86400
         self.trading, self.fail_next, self.refuse = True, None, {}
+        self.on_balance, self.listing = [], None    # TZ-71: a credit at a read of the cash; a listing made page by page
         self.reads = collections.Counter()
         self.log, self.on_poll, self.unnamed, self.boom = [], [], [], None
         self.updates, self.sent, self.uid = [], [], 100
@@ -2034,6 +2294,8 @@ class KFake:
                                                   "scopes": ["read", "write::trade"]}],
                                     "api_key_region_expiration_ts": self.attest})
         if method == "GET" and p == "/portfolio/subaccounts/balances":
+            if self.on_balance:
+                self.on_balance.pop(0)()
             return self.reply(200, {"subaccount_balances": [{"subaccount_number": 1, "exchange_index": 0,
                                                              "balance": "%.6f" % float(self.cash)}]})
         if method == "GET" and p == "/portfolio/orders":
@@ -2058,6 +2320,10 @@ class KFake:
             rows = [{k: v for k, v in s.items() if not k.startswith("_")} for s in self.settles
                     if s["_seen"] <= self.reads["settles"]]
             return self.reply(200, {"settlements": rows, "cursor": ""})
+        if method == "GET" and p == "/markets" and self.listing is not None:
+            pages, make = self.listing
+            i = int(q.get("cursor") or 0)
+            return self.reply(200, {"markets": make(i), "cursor": str(i + 1) if i + 1 < pages else ""})
         if method == "GET" and p == "/markets":
             start = int(q.get("cursor") or 0)
             page = self.markets[start:start + int(q.get("limit", 1000))]
@@ -2332,7 +2598,7 @@ def mode_selftest():
        "K2's reading through K0's bet_log, and a losing run read NO EARN")
     # the audit hook's policy
     tp = Paths(etc="/tmp/km1-selftest-etc", var="/tmp/km1-selftest-var")
-    modes = ("serve", "host", "find-chat", "ready", "prove", "clear-stop", "status", "unit", "selftest")
+    modes = ("serve", "host", "find-chat", "ready", "prove", "reprove", "clear-stop", "status", "unit", "selftest")
     ok(policy("serve", "socket.__new__", (None, socket.AF_INET6), tp) is not None and
        policy("serve", "socket.__new__", (None, socket.AF_INET), tp) is None, "IPv4 alone")
     ok(policy("serve", "socket.getaddrinfo", ("evil.example", 443, socket.AF_INET), tp) is not None and
@@ -2356,7 +2622,7 @@ def mode_selftest():
        policy("unit", "subprocess.Popen", ("systemctl", ["systemctl"]), tp) is None, "processes by mode")
     # the flows, on a temporary tree and the stand-in, each under its own mode's policy
     root = "/tmp/km1-selftest-%d" % os.getpid()
-    paths = Paths(etc=root + "/etc", var=root + "/var", svc=here)
+    paths = Paths(etc=root + "/etc", var=root + "/var", svc=here, attest=root + "/attest/attest.json")
     HOOK_PATHS[0] = paths
 
     def orders():
@@ -2515,11 +2781,64 @@ def mode_selftest():
         fk.hit("S3-E3-M", Fr(1, 100))
         clk.sleep(1)
         ok(serve(80) == 0 and stop_reason() is None, "a settlement six reads late, a fill listed between: no stop")
-        fk.slag, fk.lag = 4, 2
         fk.slag, fk.lag = 2, 1
-        # the cash moved by hand: three reads apart with nothing new listed - UNRECONCILED
+
+        def hold():
+            return (R.load_json(paths.state) or {}).get("hold")
+
+        def resting_now():
+            return [o for o in fk.orders if o["status"] == "resting"]
+
+        # map item 238 (2), K2's three reads (TZ-71): three settlements, each credited at a read of the cash and listed
+        # four reads of the settlements later - the cash in motion while nothing new is listed is a lag, no strike that
+        # holds; KM1's first rule, a strike at every read with nothing new listed, holds at the third
+        for i in (40, 41):                               # two markets more, each a key of its own
+            fk.series["S%d" % i] = dict(fk.series["S1"], ticker="S%d" % i)
+            add("S%d-E%d-M" % (i, i), "0.8600", "0.8800", 86000, [("0.85", "40"), ("0.86", "12")], [("0.12", "8")])
+        clk.sleep(SCAN_S)
+        ok(serve(3) == 0 and {"S40-E40-M", "S41-E41-M"} <= {o["ticker"] for o in live()}, "serve runs")
+        settled = {s_["ticker"] for s_ in fk.settles}    # a market settles once
+        fk.hit("S40-E40-M", Fr(1, 10))
+        clk.sleep(LEDGER_S)
+        ok(serve(14) == 0 and stop_reason() is None, "serve runs")
+        three = [t for t in sorted(fk.positions) if fk.positions[t] and t not in settled][:3]
+        n_settled = len(fk.settles)
+
+        def holds():
+            return sum(open(paths.var + "/journal/" + f_, encoding="utf-8").read().count('"k":"hold"')
+                       for f_ in os.listdir(paths.var + "/journal"))
+
+        holds0 = holds()
+        fk.slag = 4
+        fk.on_balance = [lambda t=t: fk.settle(t, "yes" if fk.positions[t] > 0 else "no") for t in three]
+        clk.sleep(LEDGER_S)
+        rc3 = serve(120) if len(three) == 3 else None
+        ok(len(three) == 3 and rc3 == 0 and stop_reason() is None and holds() == holds0 and not fk.on_balance and
+           len(fk.settles) == n_settled + 3, "K2's three reads: the cash credited at each, nothing listed - no hold, "
+                                             "no stop: %s" % ((three, rc3, stop_reason(), holds() - holds0,
+                                                               len(fk.on_balance), len(fk.settles) - n_settled),))
+        fk.slag = 2
+        fk.hit("S41-E41-M", Fr(1, 10))                   # a position left open, for the stop to name
+        clk.sleep(LEDGER_S)
+        ok(serve(14) == 0 and stop_reason() is None, "serve runs")
+        # the cash moved by hand and left: three reads apart with nothing moved - a hold, every bid of subaccount 1
+        # cancelled and none placed; the cash put back - the hold lifted, bids placed again; moved again and left -
+        # UNRECONCILED once the hold reaches HOLD_MAX_S (TZ-71)
+        clk.sleep(SCAN_S)
+        ok(serve(3) == 0 and resting_now(), "serve runs: %d bids resting" % len(resting_now()))
         fk.cash += 5
-        ok(serve(60) == 3 and stop_reason() == "UNRECONCILED", "UNRECONCILED stops it")
+        ok(serve(80) == 0 and stop_reason() is None and hold() is not None and not resting_now() and
+           any(t.startswith("KM1 · пауза: ") for t, _s in fk.sent), "a hold: every bid of subaccount 1 cancelled")
+        clk.sleep(SCAN_S)
+        ok(serve(40) == 0 and hold() is not None and not resting_now() and
+           not [o for o in orders().values() if o.get("status") == "live"], "none placed while the hold stands")
+        fk.cash -= 5
+        clk.sleep(SCAN_S)
+        ok(serve(40) == 0 and hold() is None and resting_now() and
+           any(t.startswith("KM1 · пауза снята") for t, _s in fk.sent), "the cash put back: the hold lifted, bids "
+                                                                         "placed again")
+        fk.cash += 5
+        ok(serve(800) == 3 and stop_reason() == "UNRECONCILED", "a hold of HOLD_MAX_S stops it UNRECONCILED")
         fk.cash -= 5
         clear()
         # a resting order of subaccount 1 not the unit's - FOREIGN; a fill of the unit's that took - TAKER
@@ -2565,6 +2884,27 @@ def mode_selftest():
         clk.sleep(ATTEST_S)
         ok(serve(4) == 0 and not any(o["ticker"] == "S10-E10-M" for o in live()) and
            any("подтверждение местоположения" in t for t, _s in fk.sent), "its bid cancelled an hour before the end")
+        # the attestation's reader (TZ-71): this key refused GET /api_keys, the reader's record fresh - the account's
+        # end, Sports bid while it holds; the record stale - Sports cancelled and skipped
+        fk.series["S30"] = dict(fk.series["S10"], ticker="S30")
+        add("S30-E30-M", "0.8600", "0.8800", 86000, [("0.85", "40"), ("0.86", "12")], [("0.12", "8")])
+        fk.keys, fk.attest = "refused", int(clk()) + 7 * 86400
+        os.makedirs(os.path.dirname(paths.attest), mode=0o700)
+        R.write_atomic(paths.attest, json.dumps({"t": clk(), "http": 200, "exp": fk.attest}).encode())
+        clk.sleep(ATTEST_S)
+        ok(serve(80) == 0 and any(o["ticker"] == "S30-E30-M" for o in live()) and
+           (R.load_json(paths.state) or {}).get("attest_src") == "reader", "Sports bid by the reader's record")
+        clk.sleep(ATTEST_FRESH_S)
+        ok(serve(4) == 0 and not any(o["ticker"] == "S30-E30-M" for o in live()) and
+           (R.load_json(paths.state) or {}).get("attest_src") == "reader stale",
+           "the reader's record stale: Sports cancelled and skipped")
+        ok(attest_of({"t": clk(), "http": 200, "exp": None}, clk()) == (None, "never attested") and
+           attest_of({"t": clk(), "http": 403}, clk()) == (None, "reader refused 403") and
+           attest_of(None, clk()) == (None, "reader unread") and
+           attest_of({"t": clk() + 60, "http": 200, "exp": 5}, clk()) == (None, "reader stale") and
+           attest_of({"t": clk(), "http": 200, "exp": True}, clk()) == (None, "reader unread") and
+           attest_of({"t": clk(), "http": 200, "exp": 1796000000}, clk()) == (1796000000, "reader"),
+           "the reader's record read")
         # «Стоп»: every bid of subaccount 1 cancelled by a cancel naming it, the report
         fk.push("Стоп")
         ok(serve(4) == 3 and stop_reason() == "Стоп" and not [o for o in fk.orders if o["status"] == "resting"] and
@@ -2646,11 +2986,16 @@ def mode_selftest():
                 reason = st_.reason
         ok(n_units >= 100 and reason == "NO EARN" and u.st["reading"]["n"] == CHECK_EVERY,
            "the units of a losing run read NO EARN at the first check: %d units, %s" % (n_units, reason))
+        pruned = [json.loads(ln) for f_ in sorted(os.listdir(paths.var + "/journal"))
+                  for ln in open(paths.var + "/journal/" + f_, encoding="utf-8").read().splitlines()
+                  if '"k":"prune"' in ln]
+        ok(pruned and sum(x["n"] for x in pruned) > 0, "the running unit's ledger prunes: %d orders in %d passes" % (
+            sum(x["n"] for x in pruned), len(pruned)))
         ok(fk.log and not fk.unnamed, "every request of the account's but its subaccounts' balances named subaccount "
            "1 (map section 7 item 224): %d of %d named none" % (len(fk.unnamed), len(fk.log)))
         # a prove whose drill sees no «Стоп» within its wait: G-STOP FAIL, every bid of subaccount 1 cancelled and read
         # gone, a stop record - no bid of a failed prove left resting
-        p2 = Paths(etc=root + "/etc", var=root + "/var2", svc=here)
+        p2 = Paths(etc=root + "/etc", var=root + "/var2", svc=here, attest=root + "/attest/attest.json")
         fk2 = KFake(clk, K, K.ed_public(kseed), kid)
         for i in range(1, 4):
             fk2.series["T%d" % i] = {"ticker": "T%d" % i, "category": "Economics", "fee_type": "quadratic",
@@ -2667,6 +3012,161 @@ def mode_selftest():
            not [o for o in fk2.orders if o["status"] == "resting"] and
            ("DELETE", "/portfolio/events/orders", "subaccount=1") in fk2.log,
            "a prove with no «Стоп» in its wait: G-PROVE FAIL, every bid cancelled and read gone, a stop record")
+        # the reprove (TZ-71), in a world of its own: KM1 proved and serving, a fill and a settlement in its records;
+        # its prove set aside as an earlier code's; a stop record standing - Q5 FAIL, no order; then G-REPROVE PASS
+        # over its own state - the order path, the unit's own stop, the ledger - its state and reading carried on
+        p5 = Paths(etc=root + "/etc", var=root + "/var5", svc=here, attest=root + "/attest/attest.json")
+        fk5 = KFake(clk, K, K.ed_public(kseed), kid)
+        for i in range(1, 9):
+            fk5.series["R%d" % i] = {"ticker": "R%d" % i, "category": "Economics", "fee_type": "quadratic",
+                                     "fee_multiplier": 1}
+            fk5.markets.append(syn("R%d-E%d-M" % (i, i), clk(), "0.8600", "0.8800", end_in=7200 + 600 * i))
+            fk5.books["R%d-E%d-M" % (i, i)] = {"yes": {Fr(85, 100): Fr(40), Fr(86, 100): Fr(12)},
+                                              "no": {Fr(12, 100): Fr(8)}}
+        fk5.on_poll = [lambda: None] * 3 + [lambda: fk5.push("Стоп")]
+        fk5.push("/start")
+        HOOK_PATHS[0] = p5
+        try:
+            os.makedirs(p5.var, mode=0o700)
+            with under("prove"):
+                rc5 = mode_prove(p5, fk5.kalshi, fk5.telegram, clock=clk, sleep=clk.sleep, drill_wait=600)
+            with under("clear-stop"):
+                clear_stop(p5, fk5.telegram)
+            with under("serve"):
+                ok(rc5 == 0 and mode_serve(p5, fk5.kalshi, fk5.telegram, clock=clk, sleep=clk.sleep, max_loops=3) == 0,
+                   "the reprove's world: proved and serving")
+            t5 = [o["ticker"] for o in fk5.orders if o["status"] == "resting"][0]
+            fk5.hit(t5, Fr(1, 10))
+            clk.sleep(LEDGER_S)
+            with under("serve"):
+                mode_serve(p5, fk5.kalshi, fk5.telegram, clock=clk, sleep=clk.sleep, max_loops=14)
+            fk5.settle(t5, "yes")
+            clk.sleep(LEDGER_S)
+            with under("serve"):
+                mode_serve(p5, fk5.kalshi, fk5.telegram, clock=clk, sleep=clk.sleep, max_loops=40)
+            TERM[0] = True                               # systemd's stop before the code is replaced
+            try:
+                with under("serve"):
+                    rc_t = mode_serve(p5, fk5.kalshi, fk5.telegram, clock=clk, sleep=clk.sleep, max_loops=3)
+            finally:
+                TERM[0] = False
+            ok(rc_t == 0 and not [o for o in fk5.orders if o["status"] == "resting"],
+               "systemd's stop before the reprove: every bid of subaccount 1 cancelled")
+            pv = R.load_json(p5.var + "/prove-1.json")
+            pv["code_sha256"] = "0" * 64
+            R.write_atomic(p5.var + "/prove-1.json", (json.dumps(pv, sort_keys=True, indent=1) + "\n").encode())
+            st0 = R.load_json(p5.state) or {}
+            R.write_stop(p5, {"reason": "selftest", "t": clk()})
+            n_orders = len(fk5.orders)
+            with under("reprove"):
+                ok(mode_reprove(p5, fk5.kalshi, fk5.telegram, clock=clk, sleep=clk.sleep) == 4 and
+                   len(fk5.orders) == n_orders, "G-REPROVE FAIL with a stop record standing: Q5, no order")
+            fk5.push("x")
+            with under("clear-stop"):
+                clear_stop(p5, fk5.telegram)
+            clk.sleep(SCAN_S)
+            with under("reprove"):
+                rc = mode_reprove(p5, fk5.kalshi, fk5.telegram, clock=clk, sleep=clk.sleep)
+            rp = R.load_json(R.prove_paths(p5)[-1]) or {}
+            st1 = R.load_json(p5.state) or {}
+        finally:
+            HOOK_PATHS[0] = paths
+        ok(rc == 0 and rp.get("pass") is True and rp.get("kind") == "reprove" and rp.get("prior") == ["0" * 64] and
+           (R.stop_record(p5) or {}).get("reason") == "reprove" and
+           not [o for o in fk5.orders if o["status"] == "resting"] and R.proved(p5, code_sha()) is not None and
+           len(fk5.orders) > n_orders and rp.get("ledger", {}).get("fills") == 1 and
+           rp.get("ledger", {}).get("settlements") == 1, "G-REPROVE PASS: %s" % {g: rp.get(g) for g in (
+               "G-POST", "G-REST", "G-CROSS", "G-CANCEL", "G-STOP", "G-LEDGER", "ledger", "diff")})
+        ok(all(st1.get(x) == st0.get(x) for x in ("start_ts", "b0", "ceil")) and
+           st1.get("reading") == st0.get("reading"), "the state and its reading carried on")
+        # the scan's memory (TZ-71; map section 7 item 238 (3)): a pass over SCAN_TEST_PAGES pages of PAGE_MARKETS
+        # markets, a page about PAGE_BYTES of JSON as the listing of 2026-11-30 measured, every market in its window,
+        # two-sided and its own key - the population's upper bound - traced: what its candidates hold at the pass's end,
+        # a candidate's share of it, and what the pass held beside them at its peak; that share times SCAN_PAGES pages'
+        # markets, with the same beside it, under SCAN_PEAK_BOUND. A candidate is cand_of's four fields; a market's
+        # document kept for the pass would be some three kilobytes a candidate more
+        p3 = Paths(etc=root + "/etc", var=root + "/var3", svc=here, attest=root + "/attest/attest.json")
+        os.makedirs(p3.var, mode=0o700)
+        pad = PAGE_BYTES // PAGE_MARKETS - len(json.dumps(syn("SC000000-E000-M", clk(), "0.8600", "0.8800")))
+
+        def page(i):
+            return [dict(syn("SC%06d-E%03d-M" % (i * PAGE_MARKETS + j, i), clk(), "0.8600", "0.8800", end_in=7200),
+                         rules_primary="r" * (pad - 20)) for j in range(PAGE_MARKETS)]
+
+        fk3, got = KFake(clk, K, K.ed_public(kseed), kid), {}
+        fk3.listing = (SCAN_TEST_PAGES, page)
+        HOOK_PATHS[0] = p3
+        try:
+            with under("serve"):
+                K_, T_, k3, tg3 = open_venue(p3, fk3.kalshi, fk3.telegram)
+                R.write_private(p3.state, (json.dumps(new_state(Fr(50), clk)) + "\n").encode())
+                u3 = Unit(p3, k3, tg3, T_, clock=clk, sleep=clk.sleep)
+                u3.between = lambda: None
+                u3.place_pass = lambda cands, n: got.update(keys=len(cands), cands=sum(
+                    len(v) for v in cands.values()), shape=next(iter(cands.values()))[0],
+                    held=tracemalloc.get_traced_memory()[0])
+                tracemalloc.start()
+                try:
+                    u3.scan_pass()
+                    got["peak"] = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+        finally:
+            HOOK_PATHS[0] = paths
+        share = got["held"] / got["cands"]
+        whole = share * SCAN_PAGES * PAGE_MARKETS + (got["peak"] - got["held"])
+        size = len(json.dumps({"markets": page(0), "cursor": "1"}))
+        out("SCAN MEMORY %d pages of %d markets, %d bytes a page: %d candidates held %d bytes, %.1f a candidate, the "
+            "pass's peak %d; at %d pages %d bytes, its bound %d" % (SCAN_TEST_PAGES, PAGE_MARKETS, size, got["cands"],
+                                                                  got["held"], share, got["peak"], SCAN_PAGES, whole,
+                                                                  SCAN_PEAK_BOUND))
+        ok(got.get("cands") == got.get("keys") == SCAN_TEST_PAGES * PAGE_MARKETS and len(got["shape"]) == 4 and
+           abs(size - PAGE_BYTES) * 100 < PAGE_BYTES and got["peak"] >= got["held"] and whole < SCAN_PEAK_BOUND,
+           "the scan's pass: %.1f bytes a candidate, %d at %d pages, under %d" % (share, whole, SCAN_PAGES,
+                                                                                 SCAN_PEAK_BOUND))
+        # the orders' memory (TZ-71): orders.jsonl of 30,000 orders final and empty whose windows ended, and a lost
+        # order a day past its window - read line by line, none kept, its traced peak under the file's size; an order
+        # filled and one whose window is open kept; prune drops what dies while the unit runs
+        p4 = Paths(etc=root + "/etc", var=root + "/var4", svc=here, attest=root + "/attest/attest.json")
+        os.makedirs(p4.var, mode=0o700)
+        base = {"key": "D|2026-12-01", "ticker": "D-E-M", "event": "D-E", "side": "yes", "price": "43/50",
+                "count": "1/10", "cap": "1/10", "mult": "1", "series": "D", "category": "Economics", "kind": "bid"}
+        with open(p4.orders, "w", encoding="utf-8") as fh:
+            for i in range(30000):
+                c = "km1-dead-%05d" % i
+                fh.write(json.dumps(dict(base, coid=c, t=clk() - 9000, wend=clk() - 7200, status="sent")) + "\n")
+                fh.write(json.dumps({"coid": c, "status": "closed", "fill": "0", "closed_t": clk() - 8000}) + "\n")
+            fh.write(json.dumps(dict(base, coid="km1-lost", t=clk() - 200000, wend=clk() - 2 * 86400,
+                                     status="lost")) + "\n")
+            fh.write(json.dumps(dict(base, coid="km1-open", key="D|2026-12-09", t=clk(), wend=clk() + 3600,
+                                     status="closed", fill="0")) + "\n")
+            fh.write(json.dumps(dict(base, coid="km1-filled", t=clk() - 9000, wend=clk() - 7200, status="closed",
+                                     fill="1/10")) + "\n")
+        fsize = os.path.getsize(p4.orders)
+        tracemalloc.start()
+        try:
+            kept, dropped = replay_file(p4.orders, clk())
+            rpeak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        ok(set(kept) == {"km1-open", "km1-filled"} and dropped == 30001 and rpeak < fsize,
+           "orders.jsonl read line by line: %d dropped, %d kept, traced peak %d bytes of a %d-byte file" % (
+               dropped, len(kept), rpeak, fsize))
+        HOOK_PATHS[0] = p4
+        try:
+            with under("serve"):
+                fk4 = KFake(clk, K, K.ed_public(kseed), kid)
+                K_, T_, k4, tg4 = open_venue(p4, fk4.kalshi, fk4.telegram)
+                u4 = Unit(p4, k4, tg4, T_, clock=clk, sleep=clk.sleep)
+                n_kept = len(u4.orders)
+                ok(key_state(u4.by_key("D|2026-12-01")) == ("owned", "D-E-M", "yes", Fr(1, 10)) and
+                   key_state(u4.by_key("D|2026-12-09"))[0] == "free", "the keys read as before")
+                clk.sleep(3600 + PENDING_MAX_S + 1)
+                u4.prune()
+        finally:
+            HOOK_PATHS[0] = paths
+        ok(n_kept == 2 and set(u4.orders) == {"km1-filled"} and u4.pruned == 30002 and
+           "D|2026-12-09" not in u4.idx, "prune: the order whose window ended left memory, the filled one kept")
         # the unit's read of systemd and KH, each under its own policy; systemctl stood in by a script on PATH that
         # writes to its stderr, which subprocess discards to the null device
         bindir = root + "/bin"
@@ -2711,6 +3211,8 @@ def main(argv):
             rc = mode_ready()
         elif mode == "prove":
             rc = mode_prove()
+        elif mode == "reprove":
+            rc = mode_reprove()
         elif mode == "clear-stop":
             rc = clear_stop(P)
         elif mode == "status":
@@ -2720,7 +3222,7 @@ def main(argv):
         elif mode == "selftest":
             rc = mode_selftest()
         else:
-            out("usage: km1-bot.py serve|host|find-chat|ready|prove|clear-stop|status|unit LABEL|selftest")
+            out("usage: km1-bot.py serve|host|find-chat|ready|prove|reprove|clear-stop|status|unit LABEL|selftest")
             rc = 2
     finally:
         out("END %s; %s" % (mode, RULES["r"].peak_line() if RULES else "frozen files not loaded"))

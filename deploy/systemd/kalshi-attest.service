@@ -1,0 +1,24 @@
+# btc-5m-twap: the location attestation's reader for KM1 (TZ-71) - Kalshi's GET /api_keys read once by K2's key,
+# bound to no subaccount, and the account's attestation's end written to /var/lib/kalshi-attest/attest.json, where
+# KM1 reads it. A oneshot its timer starts, kalshi-attest.timer; installed byte for byte as
+# /etc/systemd/system/kalshi-attest.service on the Kalshi host alone. Its stop is the timer's:
+# systemctl disable --now kalshi-attest.timer.
+[Unit]
+Description=Kalshi's location attestation read by K2's key, for KM1, once
+Wants=network-online.target
+After=network-online.target time-sync.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/kalshi-attest-svc
+ExecStart=/usr/bin/python3 -B -u /root/kalshi-attest-svc/kalshi-attest.py read
+Environment=LC_ALL=C.UTF-8 TZ=UTC PYTHONIOENCODING=utf-8
+Restart=no
+TimeoutStartSec=120
+MemoryMax=64M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kalshi-attest
+StandardOutput=append:/var/lib/kalshi-attest/service.log
+StandardError=append:/var/lib/kalshi-attest/service.log

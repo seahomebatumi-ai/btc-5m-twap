@@ -1,0 +1,14 @@
+# btc-5m-twap: the attestation's reader's timer (TZ-71) - its first read 30 s after it is started, then hourly.
+# Installed byte for byte as /etc/systemd/system/kalshi-attest.timer on the Kalshi host alone; its stop is
+# systemctl disable --now kalshi-attest.timer.
+[Unit]
+Description=Kalshi's location attestation read for KM1, hourly
+
+[Timer]
+OnActiveSec=30
+OnUnitActiveSec=3600
+AccuracySec=60
+Persistent=false
+
+[Install]
+WantedBy=timers.target
