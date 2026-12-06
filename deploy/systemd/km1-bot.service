@@ -1,0 +1,32 @@
+# btc-5m-twap: KM1's unit, resting bids for the favourite on Kalshi at 0.10 contract from subaccount 1, from the
+# Kalshi host in Stockholm (TZ-64, CANON PART II). Installed byte for byte as /etc/systemd/system/km1-bot.service on
+# the Kalshi host alone. Its stop is systemctl disable --now, which it answers by cancelling every resting order of
+# subaccount 1 before it exits; the Boss's is «Стоп» in its own Telegram chat; the last, KM1's key's deletion in his
+# Kalshi account. MemoryLow protects it from the reclaim the studio beside it would cause (map section 7 item 233).
+[Unit]
+Description=KM1 - resting bids for the favourite on Kalshi from subaccount 1, from the Kalshi host
+Wants=network-online.target
+After=network-online.target time-sync.target
+StartLimitIntervalSec=3600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/root/km1-bot-svc
+ExecStart=/usr/bin/python3 -B -u /root/km1-bot-svc/km1-bot.py serve
+Environment=LC_ALL=C.UTF-8 TZ=UTC PYTHONIOENCODING=utf-8
+Restart=on-failure
+RestartSec=60
+RestartPreventExitStatus=2 3
+TimeoutStopSec=90
+MemoryMax=192M
+MemoryLow=100M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/km1-bot
+StandardOutput=append:/var/lib/km1-bot/service.log
+StandardError=append:/var/lib/km1-bot/service.log
+
+[Install]
+WantedBy=multi-user.target
