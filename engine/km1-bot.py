@@ -31,6 +31,13 @@ lose more even were every resting bid to fill and every position to lose at once
                    exit 0; an unexpected error cancels them before it is raised. The location attestation's end is
                    this key's read of it, or the attestation's reader's record where Kalshi refuses this key the read
                    (TZ-71). The orders that can matter no more leave its memory; orders.jsonl keeps every line.
+                   Its messages (TZ-72): its results three times a day, at DIGEST_HOURS UTC, without sound - the cash
+                   of subaccount 1 as its reconciliation last read it, the positions held at their cost, the settled
+                   since the last digest and since its start, the sum at risk and the reading; the attestation's
+                   reminders a day and three hours before its end - never in the Boss's night in Batumi, but before
+                   it - and at the cut-off, and its renewal once read, each with a sound; with a sound as before, its
+                   start, its stop, its hold and the hold's end, and the reading at every CHECK_EVERY units; «Статус»
+                   on the Boss's ask. No message reads the venue.
     host           KH: this host's identity - the Kalshi host and no other; exit 1 BLOCKED on FAIL
     find-chat      the bot's chat pinned: the one private chat that sent /start in its last day of updates
     ready          G-READY: the account and the bot read; exit 4 on FAIL
@@ -62,7 +69,8 @@ every cancel names subaccount 1 (map section 7 item 224). No mode prints the pri
 address, the chat's id, or more of the Key ID or an order's id than its first eight characters.
 
 Written for CryptoTZ/TZ-64-km1-unit.md; its second version for CryptoTZ/TZ-71-km1-v2.md - the reconciliation's lag,
-the hold, the scan's memory, the orders' memory, the attestation's reader and the reprove. The TZ is the
+the hold, the scan's memory, the orders' memory, the attestation's reader and the reprove; its third for
+CryptoTZ/TZ-72-km1-v3.md - its messages alone, its rule, money, stops, reading and requests unchanged. The TZ is the
 specification.
 """
 
@@ -189,8 +197,12 @@ OPEN_SHOWN = 10                          # the positions not yet settled a stop 
 # cadences and bounds
 SCAN_S, BOOK_S, LEDGER_S, TG_POLL_S = 300, 5, 60, 5
 ATTEST_S, HEALTH_S = 3600, 3600
-DAILY_AT_S = 300                         # the day's summary five minutes into the UTC day
-REMIND_S = 86400                         # the attestation's reminder a day before it ends
+DIGEST_HOURS = (6, 12, 18)               # the results digest at 06:00, 12:00 and 18:00 UTC, without sound (TZ-72)
+REMIND_S, REMIND_LAST_S = 86400, 10800   # the attestation's reminders a day and three hours before it ends
+BATUMI_S = 14400                         # the Boss's clock, Batumi's, UTC+4 the year round, beside UTC in a message
+NIGHT_H, EVENING_H = (23, 8), 21         # a reminder ahead of the end never in Batumi's night, 23:00 to 08:00, but at
+                                         # 21:00 in Batumi before it - earlier, never later
+CASH_FRESH_S = 600                       # the cash a message shows read longer ago than this carries its instant
 READS, READ_GAP_S = 30, 1.0              # the reads of an order, a fill and the cash after a write
 LIST_GRACE_S = 30                        # an order younger than this missing from the resting orders is not yet gone
 PENDING_MAX_S = 600                      # a fill unconfirmed this long stops the unit
@@ -689,6 +701,41 @@ def reserve(o, cost_in, count_in):
         f = k2().fx(o["fill"])
         return Fr(0) if count_in >= f else max(Fr(0), cap_of(p, f, mult) - cost_in)
     return max(Fr(0), k2().fx(o["cap"]) - cost_in)
+
+# ---- the Boss's messages: the digest's instant and an instant as he reads it - pure (TZ-72) -----------------------
+
+
+def num(x):
+    """Whether a value is a number - an instant or an end - and not a bool. Pure."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def slot_of(now):
+    """The results digest's instant at or before `now`: the last of DIGEST_HOURS UTC passed, today's or the day
+    before's, epoch seconds. Pure."""
+    day = int(now // 86400) * 86400
+    past = [day + 3600 * h for h in DIGEST_HOURS if day + 3600 * h <= now]
+    return past[-1] if past else day - 86400 + 3600 * DIGEST_HOURS[-1]
+
+
+def quiet(t):
+    """A reminder's instant kept out of the Boss's night in Batumi, NIGHT_H: an instant in it moved back to EVENING_H
+    in Batumi before it - earlier, so that the warning comes while he is awake and with more time, never later. Pure."""
+    local = t + BATUMI_S
+    h = (local % 86400) / 3600
+    if NIGHT_H[1] <= h < NIGHT_H[0]:
+        return t
+    eve = local - local % 86400 + EVENING_H * 3600 - BATUMI_S
+    return eve if eve <= t else eve - 86400
+
+
+def clock_text(t, now):
+    """An instant as the Boss reads it: HH:MM UTC with Batumi's beside it, each with its date where that is not its
+    own today at `now`. Pure."""
+    u, n = (datetime.datetime.fromtimestamp(float(x), datetime.timezone.utc) for x in (t, now))
+    b, nb = (x + datetime.timedelta(seconds=BATUMI_S) for x in (u, n))
+    return "%s%s UTC (%s%s Батуми)" % ("" if u.date() == n.date() else u.strftime("%d.%m "), u.strftime("%H:%M"),
+                                       "" if b.date() == nb.date() else b.strftime("%d.%m "), b.strftime("%H:%M"))
 
 # ---- the unit ------------------------------------------------------------------------------------------------------
 
@@ -1292,6 +1339,8 @@ class Unit:
         if any(o.get("status") in ("sent", "unknown") for o in self.orders.values()):
             return
         self.balance = self.read_balance()
+        if self.balance is not None:             # the cash as Kalshi reports it, for the Boss's messages (TZ-72)
+            self.st["cash"], self.st["cash_t"] = str(self.balance), self.clock()
         ok, diff = self.R.recon_reading(self.balance, self.b0(), self.led(), len(self.fills) + len(self.settles))
         counts = (len(self.fills), len(self.settles))
         if ok is False:
@@ -1402,7 +1451,10 @@ class Unit:
         """The location attestation's end - the account's, which every key of it shares (Kalshi's changelog,
         2026-08-16): as this key reads it where Kalshi answers, else as the attestation's reader wrote it within
         ATTEST_FRESH_S (attest_of; TZ-71) - Sports, Elections and Entertainment while it holds ATTEST_MARGIN_S ahead;
-        neither read, or an account that never attested, and they are left out."""
+        neither read, or an account that never attested, and they are left out. An end later than every end read
+        before it is the Boss's renewal, told him once with a sound; the reminders before an end are remind's
+        (TZ-72)."""
+        prev = self.st.get("attest_last", self.st.get("attest_exp"))
         r = self.call("GET", "/api_keys")
         if r.status == 200 and isinstance(r.doc, dict):
             exp = r.doc.get("api_key_region_expiration_ts")
@@ -1411,19 +1463,37 @@ class Unit:
         else:
             self.st["attest_exp"], self.st["attest_src"] = attest_of(self.R.load_json(self.paths.attest), self.clock())
         self.st["attest_read"] = r.status
-        exp, now = self.st.get("attest_exp"), self.clock()
-        rem = self.st.setdefault("reminded", [])
-        if isinstance(exp, (int, float)):
-            if exp - REMIND_S <= now < exp and str(exp) + "/day" not in rem:
-                rem.append(str(exp) + "/day")
-                self.report("KM1: подтверждение местоположения в Kalshi истекает %s UTC. Подтвердите его в приложении "
-                            "Kalshi — иначе спорт, выборы и развлечения бот снимает и пропускает." %
-                            self.R.utc(exp)[:16])
-            if now >= exp - self.R.ATTEST_MARGIN_S and str(exp) + "/off" not in rem:
-                rem.append(str(exp) + "/off")
-                self.report("KM1: подтверждение местоположения истекает — заявки на спорт, выборы и развлечения "
-                            "сняты и не ставятся, пока вы его не обновите.")
+        exp = self.st.get("attest_exp")
+        if num(exp):
+            if num(prev) and exp > prev:
+                self.report("KM1 · подтверждение местоположения обновлено — действует до %s. Всё в порядке." %
+                            clock_text(exp, self.clock()))
+            self.st["attest_last"] = max(exp, prev) if num(prev) else exp
         self.j.write("attest", exp=exp, http=r.status, src=self.st.get("attest_src"))
+
+    def remind(self):
+        """The location attestation's reminders, each with a sound and once an end (TZ-72): a day and three hours
+        before it ends - each moved back out of Batumi's night (quiet) - and at the cut-off, ATTEST_MARGIN_S before
+        it, when Sports, Elections and Entertainment are cancelled and skipped; the latest one due alone, those before
+        it counted told. No request."""
+        exp, now = self.st.get("attest_exp"), self.clock()
+        if not num(exp):
+            return
+        due = [s for s, at in (("day", quiet(exp - REMIND_S)), ("3h", quiet(exp - REMIND_LAST_S)),
+                               ("off", exp - self.R.ATTEST_MARGIN_S)) if now >= at]
+        rem = self.st.setdefault("reminded", [])
+        if not due or "%s/%s" % (exp, due[-1]) in rem:
+            return
+        rem.extend("%s/%s" % (exp, s) for s in due if "%s/%s" % (exp, s) not in rem)
+        end, cut = clock_text(exp, now), clock_text(exp - self.R.ATTEST_MARGIN_S, now)
+        if due[-1] == "off":
+            self.report("KM1 · подтверждение местоположения в Kalshi %s %s: заявки на спорт, выборы и развлечения "
+                        "сняты и не ставятся, пока вы не подтвердите его в приложении Kalshi." % (
+                            "истекло" if now >= exp else "истекает", end))
+        else:
+            self.report("KM1 · через %d ч, %s, истекает подтверждение местоположения в Kalshi. Подтвердите его в "
+                        "приложении Kalshi — иначе в %s бот снимет заявки на спорт, выборы и развлечения." % (
+                            int((exp - now + 1800) // 3600), end, cut))
 
     def health(self):
         avail = self.R.disk_available()
@@ -1431,36 +1501,107 @@ class Unit:
             raise Stop("DISK", "%d bytes available on /" % avail)
 
     def report(self, text, silent=False):
+        """One message to the Boss's pinned chat: True where Telegram took it; a refusal journalled, never raised."""
         try:
             self.tg.send(text, silent=silent)
+            return True
         except self.R.TgError as exc:
             self.j.write("tg", error=str(exc)[:200])
+            return False
+
+    def tally(self):
+        """KM1's positions from its own ledger (positions_held), no request: the settled - their count, those won and
+        their result, revenue less cost and fee, with their contracts - and the open, their count and their cost
+        (TZ-72)."""
+        ps = self.positions_held()
+        done = [p for p in ps if p["settled"] is not None]
+        return {"n": len(done), "won": sum(1 for p in done if p["revenue"] > p["cost"]),
+                "result": sum((p["revenue"] - p["cost"] for p in done), Fr(0)),
+                "count": sum((p["count"] for p in done), Fr(0)), "open_n": len(ps) - len(done),
+                "open": sum((p["cost"] for p in ps if p["settled"] is None), Fr(0))}
+
+    def mark(self, t):
+        """A digest's mark, from which the next digest counts: the instant `t` and the settled positions' count,
+        those won and their result as they stand (TZ-72)."""
+        x = self.tally()
+        return {"t": t, "n": x["n"], "won": x["won"], "result": str(x["result"])}
+
+    def cash_parts(self, x):
+        """Subaccount SUB's cash as Kalshi reported it at the reconciliation's last read - with that read's instant
+        where it is older than CASH_FRESH_S - and its sum with the positions held at their cost, each as text; (None,
+        None) before the first read (TZ-72). No request."""
+        cash, at, now = self.R.fx(self.st.get("cash")), self.st.get("cash_t"), self.clock()
+        if cash is None or not num(at):
+            return None, None
+        old = "" if now - at <= CASH_FRESH_S else " — прочитан %s" % clock_text(at, now)
+        return "%s $%s" % (self.R.usd(cash), old), "%s $" % self.R.usd(cash + x["open"])
+
+    def reading_line(self):
+        """KM1's reading in words: the verdict of its last check; or none yet, the units final now and the next
+        check, with the last check's capitals where one was made (TZ-72). No request."""
+        rd = self.st.get("reading", {"n": 0, "verdict": "UNDECIDABLE"})
+        n, v = rd.get("n", 0), rd.get("verdict")
+        if v == "EARN":
+            return "Проверка: EARN после %d единиц — заработок доказан (ошибка не больше 1 из 400)" % n
+        if v == "NO EARN":
+            return "Проверка: NO EARN после %d единиц — бот остановлен" % n
+        units = len(self.R.units_of(self.positions_held(), self.clock()))
+        thr = format(self.T.threshold(), ".2f").replace(".", ",")
+        return "Проверка: решения пока нет; единиц готово %d, следующая проверка — на %d%s" % (
+            units, n + CHECK_EVERY, " · после %d: EARN %s / NO EARN %s из %s" % (
+                n, (rd.get("earn") or "0")[:4].replace(".", ","), (rd.get("no_earn") or "0")[:4].replace(".", ","),
+                thr) if n else "")
+
+    def digest_text(self, slot):
+        """The results digest (TZ-72): the cash, the positions held at their cost and their sum against the cash at
+        the start; the settled since the last digest's mark and since the start - their count, won and lost, and their
+        result; the sum at risk against the ceiling; the reading; and, while the attestation leaves them out, that.
+        From the unit's own records; no request."""
+        R, now, x = self.R, self.clock(), self.tally()
+        m = self.st.get("digest_mark") if isinstance(self.st.get("digest_mark"), dict) else {}
+        dn, dw, r0 = x["n"] - m.get("n", 0), x["won"] - m.get("won", 0), R.fx(m.get("result")) or Fr(0)
+        cash, total = self.cash_parts(x)
+        start = self.st.get("start_ts", 0)
+        lines = ["KM1 · сводка на %s" % clock_text(slot, now),
+                 "Баланс на Kalshi: %s" % (cash or "ещё не прочитан"),
+                 "Купленное ждёт расчёта: %d поз. на %s $ по цене покупки" % (x["open_n"], R.usd(x["open"])),
+                 "Всего: %s (на старте %s $)" % (total or "—", R.usd(self.b0())),
+                 "С %s: рассчитано %d — выиграли %d, проиграли %d; итог %s $" % (
+                     clock_text(m.get("t", start), now), dn, dw, dn - dw, R.usd_signed(x["result"] - r0)),
+                 "С запуска %s: рассчитано %d — выиграли %d, проиграли %d; итог %s $%s" % (
+                     R.utc(start)[8:10] + "." + R.utc(start)[5:7], x["n"], x["won"], x["n"] - x["won"],
+                     R.usd_signed(x["result"]), " · на контракт %s ¢" % R.usd_signed(x["result"] / x["count"] * 100)
+                     if x["count"] else ""),
+                 "Под риском: %s $ из лимита %s $" % (R.usd(self.at_risk()), R.usd(self.ceil(), 0)),
+                 self.reading_line()]
+        exp, src = self.st.get("attest_exp"), self.st.get("attest_src")
+        if not (num(exp) and now < exp - R.ATTEST_MARGIN_S):
+            lines.append("Спорт, выборы, развлечения пропускаются: %s" % (
+                "подтвердите местоположение в приложении Kalshi" if num(exp) or src == "never attested" else
+                "срок подтверждения местоположения не прочитан (%s)" % src))
+        return "\n".join(lines)
 
     def status_text(self):
-        R, led = self.R, self.led()
-        ms = [p for p in self.positions_held() if p["settled"] is not None]
-        won = sum(1 for p in ms if p["revenue"] > p["cost"])
-        cnt = sum((p["count"] for p in ms), Fr(0))
-        mean = ((sum((p["revenue"] for p in ms), Fr(0)) - sum((p["cost"] for p in ms), Fr(0))) / cnt) if cnt else None
-        rd = self.st.get("reading", {"n": 0, "verdict": "UNDECIDABLE"})
-        thr = format(self.T.threshold(), ".2f").replace(".", ",")
+        """«Статус»: the positions not yet settled by their count and their sum, never their list - the Boss's request
+        of 2026-12-07 - and the cash line beside them (TZ-72). No request."""
+        R, x = self.R, self.tally()
         exp = self.st.get("attest_exp")
         live = [o for o in self.orders.values() if o.get("status") == "live" and o.get("kind") == "bid"]
         on_book = sum((R.fx(o["count"]) * R.fx(o["price"]) for o in live), Fr(0))
-        n_open = len([t for t in {o["ticker"] for o in self.orders.values() if o.get("oid") in self.ingested()}
-                      if t not in self.settles])
+        cash, total = self.cash_parts(x)
+        mean = x["result"] / x["count"] if x["count"] else None
         lines = ["KM1 · Kalshi · заявки на фаворита 0,80–0,95 по лучшей цене покупки, по 0,10 контракта",
                  "Остановлен: %s" % self.stop_reason if self.stop_reason else "Работает с %s UTC" %
                  R.utc(self.st.get("start_ts", 0))[:16].replace("T", " "),
+                 "Баланс на Kalshi: %s" % ("%s · с купленным %s (на старте %s $)" % (cash, total, R.usd(self.b0()))
+                                           if cash else "ещё не прочитан"),
                  "Заявок на книге: %d, в них до %s $" % (len(live), R.usd(on_book)),
-                 "Открытых позиций: %d, в них %s $" % (n_open, R.usd(led["open"])),
-                 "Рассчитано: %d — выиграли %d, проиграли %d" % (len(ms), won, len(ms) - won),
+                 "Открытых позиций: %d, в них %s $" % (x["open_n"], R.usd(x["open"])),
+                 "Рассчитано: %d — выиграли %d, проиграли %d" % (x["n"], x["won"], x["n"] - x["won"]),
                  "Итог рассчитанных: %s $ · на контракт %s ¢ (KM0: +2,72 ¢)" % (
-                     R.usd_signed(-led["realized"]), R.usd_signed(mean * 100) if mean is not None else "—"),
+                     R.usd_signed(x["result"]), R.usd_signed(mean * 100) if mean is not None else "—"),
                  "Под риском: %s $ из лимита %s $" % (R.usd(self.at_risk()), R.usd(self.ceil(), 0)),
-                 "Проверка: %s после %d единиц · EARN %s / NO EARN %s из %s" % (
-                     rd.get("verdict"), rd.get("n", 0), (rd.get("earn") or "0")[:4].replace(".", ","),
-                     (rd.get("no_earn") or "0")[:4].replace(".", ","), thr),
+                 self.reading_line(),
                  "Сверка с балансом: %s" % (
                      "пауза с %s UTC, заявки сняты" % R.utc(self.st["hold"]["t"])[11:16]
                      if self.st.get("hold") is not None else "да" if self.strikes["recon"] == 0 else
@@ -1468,12 +1609,13 @@ class Unit:
                  "Спорт, выборы, развлечения: %s" % (
                      "до %s UTC" % R.utc(exp - R.ATTEST_MARGIN_S)[:16].replace("T", " ")
                      if isinstance(exp, (int, float)) and self.clock() < exp - R.ATTEST_MARGIN_S else "пропускаются")]
-        return "\n".join(lines + self.open_lines())
+        return "\n".join(lines)
 
     def open_lines(self, limit=OPEN_SHOWN):
-        """The positions not yet settled, for the Boss to watch at a stop and at «Статус» (his decision of
-        2026-12-06): the first `limit` by the day of their end and their ticker - market, side, contracts, mean price -
-        and the count of the rest; none where nothing is open. From the unit's own ledger; no request."""
+        """The positions not yet settled, for the Boss to watch at a stop (his decision of 2026-12-06; «Статус» names
+        their count and sum alone since TZ-72): the first `limit` by the day of their end and their ticker - market,
+        side, contracts, mean price - and the count of the rest; none where nothing is open. From the unit's own
+        ledger; no request."""
         ps = sorted((p for p in self.positions_held() if p["settled"] is None), key=lambda p: (p["day"], p["ticker"]))
         if not ps:
             return []
@@ -1487,27 +1629,25 @@ class Unit:
         return found
 
     def digests(self):
+        """The hour's counts into the journal, no message - the hourly digest and the day's summary gone; the results
+        digest at each of DIGEST_HOURS UTC, without sound, once a slot, the next counting from the last Telegram
+        took (TZ-72). No request."""
         now = self.clock()
         h = int(now // 3600)
         if self.st.get("hour") is None:
             self.st["hour"] = h
         if h > self.st["hour"]:
             if self.hour:
-                live = len([o for o in self.orders.values() if o.get("status") == "live" and o.get("kind") == "bid"])
-                self.report("KM1 · %s–%s UTC: поставлено заявок %d, из них переставлено %d, снято %d; исполнений "
-                            "%d, рассчитано %d; на книге %d; под риском %s $ из %s." % (
-                                self.R.utc(self.st["hour"] * 3600)[11:16], self.R.utc(h * 3600)[11:16],
-                                self.hour["placed"], self.hour["replaced"], self.hour["cancelled"],
-                                self.hour["fills"], self.hour["settles"], live, self.R.usd(self.at_risk()),
-                                self.R.usd(self.ceil(), 0)), silent=True)
+                self.j.write("hour", t0=self.st["hour"] * 3600, **dict(self.hour))
             self.hour = collections.Counter()
             self.st["hour"] = h
-        d = self.R.day_text(now - DAILY_AT_S)
-        if self.st.get("daily") is None:
-            self.st["daily"] = d
-        if d != self.st["daily"]:
-            self.report("KM1 · итог дня %s\n%s" % (self.st["daily"], self.status_text()))
-            self.st["daily"] = d
+        slot = slot_of(now)
+        if not num(self.st.get("digest_slot")):
+            self.st["digest_slot"] = slot
+        if slot > self.st["digest_slot"]:
+            if self.report(self.digest_text(slot), silent=True):
+                self.st["digest_mark"] = self.mark(slot)     # the next counts from the last the Boss received
+            self.st["digest_slot"] = slot
 
     # -- Telegram: the Boss's commands ----------------------------------------------------------------------------
 
@@ -1551,7 +1691,7 @@ class Unit:
                  "reprove": "проверка новой версии кода"}.get(reason, reason)
         self.report("KM1 остановлен: %s%s. Его заявки сняты; купленное держится до расчёта; новых заявок нет. Запуск "
                     "снова — только на хосте.\n\n%s" % (label, (" — " + detail) if detail and reason not in (
-                        "drill", "reprove") else "", self.status_text()))
+                        "drill", "reprove") else "", "\n".join([self.status_text()] + self.open_lines())))
         return 3
 
     def resting_gone(self):
@@ -1629,6 +1769,7 @@ class Unit:
             self.save_series()
             self.series_dirty = False
         self.digests()
+        self.remind()
         self.save()
         wait = min(self.due["ledger"], self.due["book"], self.due["scan"]) - self.clock()
         if wait >= 1:
@@ -1641,6 +1782,11 @@ class Unit:
         """The unit's loop until a stop. Returns 3 after a stop."""
         try:
             self.load_venue()
+            self.st["digest_slot"] = slot_of(self.clock())       # no digest of a slot passed while it was down
+            if not isinstance(self.st.get("digest_mark"), dict):
+                self.st["digest_mark"] = self.mark(self.clock())
+            self.st.pop("cash", None)            # a cash read before this start is not shown beside the positions
+            self.st.pop("cash_t", None)          # read now: the reconciliation's first read shows it
             self.j.write("start", b0=self.st["b0"], ceil=self.st["ceil"], orders=len(self.orders),
                          fills=len(self.fills), settles=len(self.settles), code_sha256=code_sha())
             out("SERVE start: %d orders, %d live, %d fills, %d settlements, at risk %s" % (
@@ -2219,7 +2365,7 @@ class KFake:
         self.on_balance, self.listing = [], None    # TZ-71: a credit at a read of the cash; a listing made page by page
         self.reads = collections.Counter()
         self.log, self.on_poll, self.unnamed, self.boom = [], [], [], None
-        self.updates, self.sent, self.uid = [], [], 100
+        self.updates, self.sent, self.uid, self.tg_down = [], [], 100, False
 
     def reply(self, status, doc):
         data = b"" if doc is None else json.dumps(doc).encode("utf-8")
@@ -2433,6 +2579,8 @@ class KFake:
             if not rows and params.get("timeout"):
                 self.clock.sleep(params["timeout"])
             return self.tg_ok(rows)
+        if name == "sendMessage" and self.tg_down:     # TZ-72: Telegram refusing, as its Bot API answers a 502
+            return 200, {}, b'{"ok": false, "error_code": 502, "description": "Bad Gateway"}', None, 1
         if name == "sendMessage":
             assert params["chat_id"] == self.chat
             self.sent.append((params["text"], params.get("disable_notification")))
@@ -2596,6 +2744,19 @@ def mode_selftest():
     ok((le, ln_) == (T.bet_log(xs, M_E, D_E, CAP_E, True), T.bet_log(xs, M_N, D_N, CAP_N, False)) and
        verdict == T.reading(le, ln_) and R.check_reading(T, [Fr(-88, 100)] * 200, 200)[2] == "NO EARN",
        "K2's reading through K0's bet_log, and a losing run read NO EARN")
+    # the Boss's messages (TZ-72), on literals GNU date computed: the digest's instants, and an instant in UTC and in
+    # Batumi's clock, each with its date where it is not its own today
+    ok([slot_of(t) for t in (1796100000, 1796104799, 1796104800, 1796126401, 1796169599)] ==
+       [1796061600, 1796061600, 1796104800, 1796126400, 1796148000] and DIGEST_HOURS == (6, 12, 18),
+       "the digest's instants: 06:00, 12:00 and 18:00 UTC, the last passed")
+    ok(clock_text(1796104800, 1796104830) == "06:00 UTC (10:00 Батуми)" and
+       clock_text(1797194138, 1797109200) == "13.12 20:35 UTC (14.12 00:35 Батуми)" and
+       clock_text(1797194138, 1797184800) == "20:35 UTC (14.12 00:35 Батуми)" and
+       clock_text(1796592606, 1796623230) == "06.12 21:30 UTC (01:30 Батуми)" and num(5) and num(5.5) and
+       not num(True) and not num(None) and not num("5"), "an instant as the Boss reads it, UTC and Batumi's")
+    ok(quiet(1797107738) == 1797094800 and quiet(1797183338) == 1797183338 and quiet(1796616000) == 1796616000 and
+       quiet(1796615999) == 1796576400 and quiet(1796670000) == 1796662800 and quiet(1796669999) == 1796669999 and
+       NIGHT_H == (23, 8) and EVENING_H == 21, "a reminder kept out of Batumi's night: at 21:00 in Batumi before it")
     # the audit hook's policy
     tp = Paths(etc="/tmp/km1-selftest-etc", var="/tmp/km1-selftest-var")
     modes = ("serve", "host", "find-chat", "ready", "prove", "reprove", "clear-stop", "status", "unit", "selftest")
@@ -2765,7 +2926,13 @@ def mode_selftest():
         fk.push("Статус")
         clk.sleep(3700)
         ok(serve(40) == 0 and stop_reason() is None, "settlements listed late leave the unit running")
-        ok(any("Рассчитано: " in t for t, _s in fk.sent) and any(s for _t, s in fk.sent), "«Статус» and a digest")
+        reply = [t for t, _s in fk.sent if t.startswith("KM1 · Kalshi · ")]
+        ok(reply and "Рассчитано: " in reply[-1] and "Открытых позиций: " in reply[-1] and
+           "Открытых позиций: 0," not in reply[-1] and "Купленное, ещё не рассчитано" not in reply[-1] and
+           re.search(r"^Баланс на Kalshi: [0-9]+,[0-9]{2} \$ · с купленным [0-9]+,[0-9]{2} \$ \(на старте 50,00 \$\)$",
+                     reply[-1], re.M) and [s for t, s in fk.sent if t.startswith("KM1 · сводка на ")] == [True],
+           "«Статус» with positions open: their count and sum and the cash, never their list; one results digest at "
+           "06:00 UTC, without sound (TZ-72)")
         led = R.ledger({f["fill_id"]: dict(R.fill_row(f), taker=False) for f in fk.fills},
                        {s["ticker"]: R.settle_row(s) for s in fk.settles})
         ok(led["back"] == Fr(1, 10) and abs(fk.cash - (Fr(50) - led["out"] + led["back"])) < Fr(1, 10 ** 6),
@@ -2991,6 +3158,10 @@ def mode_selftest():
                   if '"k":"prune"' in ln]
         ok(pruned and sum(x["n"] for x in pruned) > 0, "the running unit's ledger prunes: %d orders in %d passes" % (
             sum(x["n"] for x in pruned), len(pruned)))
+        hours = sum(open(paths.var + "/journal/" + f_, encoding="utf-8").read().count('"k":"hour"')
+                    for f_ in os.listdir(paths.var + "/journal"))
+        ok(hours > 0 and not [t for t, _s in fk.sent if "поставлено заявок" in t or "итог дня" in t],
+           "no hourly digest and no day's summary: the hour's counts in the journal alone, %d hours (TZ-72)" % hours)
         ok(fk.log and not fk.unnamed, "every request of the account's but its subaccounts' balances named subaccount "
            "1 (map section 7 item 224): %d of %d named none" % (len(fk.unnamed), len(fk.log)))
         # a prove whose drill sees no «Стоп» within its wait: G-STOP FAIL, every bid of subaccount 1 cancelled and read
@@ -3167,6 +3338,193 @@ def mode_selftest():
             HOOK_PATHS[0] = paths
         ok(n_kept == 2 and set(u4.orders) == {"km1-filled"} and u4.pruned == 30002 and
            "D|2026-12-09" not in u4.idx, "prune: the order whose window ended left memory, the filled one kept")
+        # the Boss's messages (TZ-72), in a world of their own: KM1 serving the stand-in from a state of its own - three
+        # bids, two filled at 0.86; «Статус» with both open; one settled won, then a results digest; the other settled
+        # lost, then a digest counting from the last; a start after slots passed while it was down; the digest and
+        # «Статус» reading nothing of the venue; the attestation's reminders, its renewal and a reminder late. Every
+        # line expected is the stand-in's own money: 50 less two fills of 0.10 at 0.86, plus 0.10 for the one won
+        p6 = Paths(etc=root + "/etc", var=root + "/var6", svc=here, attest=root + "/attest6/attest.json")
+        fk6 = KFake(clk, K, K.ed_public(kseed), kid)
+        for i in range(1, 4):
+            fk6.series["M%d" % i] = {"ticker": "M%d" % i, "category": "Economics", "fee_type": "quadratic",
+                                     "fee_multiplier": 1}
+            fk6.markets.append(syn("M%d-E%d-M" % (i, i), clk(), "0.8600", "0.8800", end_in=86000 - 600 * i))
+            fk6.books["M%d-E%d-M" % (i, i)] = {"yes": {Fr(85, 100): Fr(40), Fr(86, 100): Fr(12)},
+                                              "no": {Fr(12, 100): Fr(8)}}
+
+        def serve6(n):
+            with under("serve"):
+                return mode_serve(p6, fk6.kalshi, fk6.telegram, clock=clk, sleep=clk.sleep, max_loops=n)
+
+        def news(since, word):
+            return [(t_, s_) for t_, s_ in fk6.sent[since:] if word in t_]
+
+        def next_slot():
+            return min(x_ for x_ in (slot_of(clk() + 3600 * h_) for h_ in range(1, 13)) if x_ > clk())
+
+        def attest6(exp_):
+            R.write_atomic(p6.attest, json.dumps({"t": clk(), "http": 200, "exp": exp_}).encode())
+
+        HOOK_PATHS[0] = p6
+        try:
+            os.makedirs(p6.var, mode=0o700)
+            os.makedirs(os.path.dirname(p6.attest), mode=0o700)
+            R.write_private(p6.state, (json.dumps(new_state(Fr(50), clk), sort_keys=True, indent=1) + "\n").encode())
+            t6 = clk()
+            d6 = time.strftime("%d.%m", time.gmtime(int(t6)))
+            ok(serve6(3) == 0 and len([o for o in fk6.orders if o["status"] == "resting"]) == 3,
+               "the messages' world: three bids resting")
+            fk6.hit("M1-E1-M", Fr(1, 10))
+            fk6.hit("M2-E2-M", Fr(1, 10))
+            clk.sleep(LEDGER_S)
+            ok(serve6(14) == 0, "serve runs")
+            n6 = len(fk6.sent)
+            fk6.push("Статус")
+            ok(serve6(4) == 0, "serve runs")
+            said = [t_ for t_, _s in fk6.sent[n6:] if t_.startswith("KM1 · Kalshi · ")]
+            ok(len(said) == 1 and "Открытых позиций: 2, в них 0,17 $" in said[0].split("\n") and
+               "Баланс на Kalshi: 49,83 $ · с купленным 50,00 $ (на старте 50,00 $)" in said[0].split("\n") and
+               "Купленное, ещё не рассчитано" not in said[0] and "M1-E1-M" not in said[0],
+               "«Статус» with two positions open: their count, their sum and the cash, never their list: %s" % said)
+            fk6.settle("M1-E1-M", "yes")
+            clk.sleep(LEDGER_S)
+            ok(serve6(40) == 0 and [t_ for t_, _s in fk6.sent if t_.startswith("KM1 запущен")][-1].count(
+                "\nБаланс на Kalshi: ещё не прочитан\n") == 1, "a start shows no cash read before it beside the "
+                                                                "positions read at it")
+            s1 = next_slot()
+            clk.sleep(s1 - 20 - clk())
+            n6 = len(fk6.sent)
+            ok(serve6(12) == 0, "serve runs")
+            dig = news(n6, "KM1 · сводка на ")
+            lines1 = dig[0][0].split("\n") if len(dig) == 1 else []
+            want1 = ["KM1 · сводка на %s" % clock_text(s1, s1), "Баланс на Kalshi: 49,93 $",
+                     "Купленное ждёт расчёта: 1 поз. на 0,09 $ по цене покупки", "Всего: 50,01 $ (на старте 50,00 $)",
+                     "С %s: рассчитано 1 — выиграли 1, проиграли 0; итог +0,01 $" % clock_text(t6, s1),
+                     "С запуска %s: рассчитано 1 — выиграли 1, проиграли 0; итог +0,01 $ · на контракт +14,00 ¢" % d6]
+            ok(len(dig) == 1 and dig[0][1] is True and lines1[:6] == want1 and len(lines1) == 9 and
+               re.fullmatch(r"Под риском: [0-9]+,[0-9]{2} \$ из лимита 50 \$", lines1[6]) and
+               lines1[7] == "Проверка: решения пока нет; единиц готово 0, следующая проверка — на 100" and
+               lines1[8] == "Спорт, выборы, развлечения пропускаются: срок подтверждения местоположения не прочитан "
+                            "(reader unread)" and R.fx((R.load_json(p6.state) or {}).get("cash")) == fk6.cash,
+               "one results digest at its slot, without sound, its lines the stand-in's money: %s" % lines1)
+            fk6.settle("M2-E2-M", "no")
+            clk.sleep(LEDGER_S)
+            ok(serve6(40) == 0, "serve runs")
+            s2 = next_slot()
+            clk.sleep(s2 - 20 - clk())
+            n6 = len(fk6.sent)
+            ok(serve6(12) == 0, "serve runs")
+            dig = news(n6, "KM1 · сводка на ")
+            lines2 = dig[0][0].split("\n") if len(dig) == 1 else []
+            want2 = ["KM1 · сводка на %s" % clock_text(s2, s2), "Баланс на Kalshi: 49,93 $",
+                     "Купленное ждёт расчёта: 0 поз. на 0,00 $ по цене покупки", "Всего: 49,93 $ (на старте 50,00 $)",
+                     "С %s: рассчитано 1 — выиграли 0, проиграли 1; итог -0,09 $" % clock_text(s1, s2),
+                     "С запуска %s: рассчитано 2 — выиграли 1, проиграли 1; итог -0,07 $ · на контракт -36,00 ¢" % d6]
+            ok(len(dig) == 1 and dig[0][1] is True and lines2[:6] == want2 and not news(0, "итог дня"),
+               "the next digest counts from the last; no day's summary: %s" % lines2)
+            fk6.tg_down = True                           # the next slot's digest refused by Telegram
+            s3 = next_slot()
+            clk.sleep(s3 - 20 - clk())
+            n6 = len(fk6.sent)
+            ok(serve6(12) == 0, "serve runs")
+            refused = (len(fk6.sent) == n6, (R.load_json(p6.state) or {}).get("digest_mark", {}).get("t"),
+                       (R.load_json(p6.state) or {}).get("digest_slot"))
+            fk6.tg_down = False
+            s4 = next_slot()
+            clk.sleep(s4 - 20 - clk())
+            n6 = len(fk6.sent)
+            ok(serve6(12) == 0, "serve runs")
+            dig = news(n6, "KM1 · сводка на ")
+            lines4 = dig[0][0].split("\n") if len(dig) == 1 else []
+            ok(refused == (True, s2, s3) and len(dig) == 1 and lines4[:2] == ["KM1 · сводка на %s" % clock_text(
+                s4, s4), "Баланс на Kalshi: 49,93 $"] and lines4[4] == "С %s: рассчитано 0 — выиграли 0, проиграли 0; "
+                                                                     "итог +0,00 $" % clock_text(s2, s4),
+               "a digest Telegram refused: its slot passed, its mark kept - the next counts from the last the Boss "
+               "received: %s %s" % (refused, lines4))
+            clk.sleep(13 * 3600)
+            n6 = len(fk6.sent)
+            ok(serve6(2) == 0 and not news(n6, "KM1 · сводка на ") and not news(0, "итог дня") and
+               not news(0, "поставлено заявок"), "a start after slots passed while it was down: no digest of them, no "
+                                                "day's summary, no hourly digest")
+            with under("serve"):
+                K6, T6, k6, tg6 = open_venue(p6, fk6.kalshi, fk6.telegram)
+                u6 = Unit(p6, k6, tg6, T6, clock=clk, sleep=clk.sleep)
+                u6.load_venue()
+                n_log = len(fk6.log)
+                txt6 = u6.digest_text(slot_of(clk())) + "\n" + u6.status_text()
+                u6.st["cash_t"] = clk() - CASH_FRESH_S - 1
+                stale = u6.cash_parts(u6.tally())
+            ok(len(fk6.log) == n_log and "Баланс на Kalshi: 49,93 $" in txt6.split("\n") and
+               stale == ("49,93 $ — прочитан %s" % clock_text(clk() - CASH_FRESH_S - 1, clk()), "49,93 $"),
+               "the digest and «Статус» read nothing of the venue: the cash as the reconciliation read it, its instant "
+               "beside it once older than CASH_FRESH_S")
+            # the attestation's end read from the reader's record, kept fresh, at instants of Batumi's day: no reminder
+            # a day and more ahead; a day before, three hours before and at the cut-off, each once, with a sound; a
+            # later end - the renewal, once; an end read three hours or less ahead - its last reminder alone; an end
+            # whose day ahead falls in Batumi's night - its reminder at 21:00 in Batumi before it, never in the night
+            def pre(exp_, t_):
+                return ("KM1 · через %d ч, %s, истекает подтверждение местоположения в Kalshi. Подтвердите его в "
+                        "приложении Kalshi — иначе в %s бот снимет заявки на спорт, выборы и развлечения." % (
+                            (exp_ - t_ + 1800) // 3600, clock_text(exp_, t_), clock_text(exp_ - 3600, t_)), False)
+
+            t_day = (int(clk()) // 86400 + 1) * 86400 + 8 * 3600     # the next 08:00 UTC, 12:00 in Batumi
+            clk.sleep(t_day - clk())
+            exp6 = t_day + 25 * 3600                                 # 09:00 UTC the day after, 13:00 in Batumi
+            attest6(exp6)
+            n6 = len(fk6.sent)
+            ok(serve6(3) == 0 and not news(n6, "подтверждение местоположения") and
+               (R.load_json(p6.state) or {}).get("attest_last") == exp6,
+               "the first end read, a day and more ahead: no reminder, no renewal")
+            told = []
+            for at_, kind in ((exp6 - 86400 + 30, "pre"), (None, None), (exp6 - 3 * 3600 + 30, "pre"),
+                              (exp6 - 3600 + 30, "off")):
+                if at_ is not None:
+                    clk.sleep(at_ - clk())
+                attest6(exp6)
+                t_r, n6 = clk(), len(fk6.sent)
+                serve6(3)
+                got = news(n6, "подтверждение местоположения")
+                if kind is None:
+                    told.append(got == [])
+                elif kind == "off":
+                    told.append(got == [("KM1 · подтверждение местоположения в Kalshi истекает %s: заявки на спорт, "
+                                         "выборы и развлечения сняты и не ставятся, пока вы не подтвердите его в "
+                                         "приложении Kalshi." % clock_text(exp6, t_r), False)])
+                else:
+                    told.append(got == [pre(exp6, t_r)])
+            ok(told == [True, True, True, True], "the reminders a day and three hours before the end and at the "
+                                                 "cut-off, each once, with a sound: %s" % told)
+            exp_r = exp6 + 7 * 86400
+            attest6(exp_r)
+            t_r, n6 = clk(), len(fk6.sent)
+            serve6(3)
+            renew = news(n6, "подтверждение местоположения")
+            n6 = len(fk6.sent)
+            serve6(3)
+            ok(renew == [("KM1 · подтверждение местоположения обновлено — действует до %s. Всё в порядке." %
+                          clock_text(exp_r, t_r), False)] and not news(n6, "подтверждение местоположения"),
+               "a later end: the renewal told once, with a sound; the same end again - nothing: %s" % renew)
+            exp_l = int(clk()) + 2 * 3600
+            attest6(exp_l)
+            t_r, n6 = clk(), len(fk6.sent)
+            serve6(3)
+            late = news(n6, "подтверждение местоположения")
+            ok(late == [pre(exp_l, t_r)], "an end read three hours ahead: its last reminder due alone: %s" % late)
+            exp_n = (int(clk()) // 86400 + 3) * 86400 + 21 * 3600    # 21:00 UTC: its day ahead 01:00 in Batumi
+            clk.sleep(exp_n - 28 * 3600 - 60 - clk())                # a minute before 21:00 in Batumi the day before
+            attest6(exp_n)
+            n6 = len(fk6.sent)
+            serve6(3)
+            before = news(n6, "подтверждение местоположения")
+            clk.sleep(90)
+            attest6(exp_n)
+            t_r, n6 = clk(), len(fk6.sent)
+            serve6(3)
+            night = news(n6, "подтверждение местоположения")
+            ok(before == [] and night == [pre(exp_n, t_r)] and night[0][0].startswith("KM1 · через 28 ч, "),
+               "an end whose day ahead falls in Batumi's night: its reminder at 21:00 in Batumi before it: %s" % night)
+        finally:
+            HOOK_PATHS[0] = paths
         # the unit's read of systemd and KH, each under its own policy; systemctl stood in by a script on PATH that
         # writes to its stderr, which subprocess discards to the null device
         bindir = root + "/bin"
