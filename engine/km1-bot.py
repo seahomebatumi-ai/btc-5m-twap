@@ -20,13 +20,18 @@ lose more even were every resting bid to fill and every position to lose at once
                    of subaccount 1, each fill known by the venue's record of its order and the subaccount's positions
                    read again until they agree; positions settled, grouped into KM1's units, and KM1's reading at every
                    CHECK_EVERY units; reports and the one command that acts, «Стоп», in the Boss's pinned Telegram
-                   chat. Its money and the venue's cash apart at RECON_STRIKES reads, since the last that reconciled,
-                   with neither the venue's records nor the cash moved since the read before hold it - every resting
-                   order of subaccount 1 cancelled, none placed - until a read reconciles. It stops - every resting order of subaccount 1
+                   chat. A state that ends by itself holds it and never stops it (TZ-77): its money and the venue's
+                   cash apart at RECON_STRIKES reads, since the last that reconciled, with neither the venue's records
+                   nor the cash moved since the read before; the venue's records apart for PENDING_MAX_S with no lag
+                   of Kalshi's to explain them, for LAG_MAX_S with one; its account unread for PENDING_MAX_S; its key
+                   refused; the host's clock; the room on `/` under DISK_FLOOR - every resting order of subaccount 1
+                   cancelled, none placed, until a whole read of the account agrees, reconciles and finds the clock and
+                   the room held. An order gone from the resting orders whose record Kalshi does not list is closed by
+                   its fills where they fill it whole, and waits otherwise, its key taking no bid and its money counted
+                   at its most: it holds and stops nothing. It stops - every resting order of subaccount 1
                    cancelled and read gone, a stop record that holds across restarts and boots, exit 3 - on «Стоп», on
-                   its realized loss reaching its stop, on KM1 reading NO EARN, on a hold of HOLD_MAX_S, on a fill,
-                   settlement or resting order not its own, on a fill of its that took liquidity, on a fill unconfirmed
-                   for PENDING_MAX_S, on its key refused, on the clock and on the disk floor. systemd's SIGTERM is read
+                   its realized loss reaching its stop, on KM1 reading NO EARN, on a fill, settlement or resting
+                   order not its own and on a fill of its that took liquidity. systemd's SIGTERM is read
                    at the next safe point: every resting order of subaccount 1 cancelled and read gone, no stop record,
                    exit 0; an unexpected error cancels them before it is raised. The location attestation's end is
                    this key's read of it, or the attestation's reader's record where Kalshi refuses this key the read
@@ -36,8 +41,9 @@ lose more even were every resting bid to fill and every position to lose at once
                    since the last digest and since its start, the sum at risk and the reading; the attestation's
                    reminders a day and three hours before its end - never in the Boss's night in Batumi, but before
                    it - and at the cut-off, and its renewal once read, each with a sound; with a sound as before, its
-                   start, its stop, its hold and the hold's end, and the reading at every CHECK_EVERY units; «Статус»
-                   on the Boss's ask. No message reads the venue.
+                   start, its stop and the reading at every CHECK_EVERY units - but no sound in his night, and none at
+                   a hold or its end (TZ-77); «Статус» and «Сделки», the trades themselves (TZ-77), on the Boss's ask.
+                   No message reads the venue but «Сделки», the markets' names, once.
     host           KH: this host's identity - the Kalshi host and no other; exit 1 BLOCKED on FAIL
     find-chat      the bot's chat pinned: the one private chat that sent /start in its last day of updates
     ready          G-READY: the account and the bot read; exit 4 on FAIL
@@ -70,8 +76,9 @@ address, the chat's id, or more of the Key ID or an order's id than its first ei
 
 Written for CryptoTZ/TZ-64-km1-unit.md; its second version for CryptoTZ/TZ-71-km1-v2.md - the reconciliation's lag,
 the hold, the scan's memory, the orders' memory, the attestation's reader and the reprove; its third for
-CryptoTZ/TZ-72-km1-v3.md - its messages alone, its rule, money, stops, reading and requests unchanged. The TZ is the
-specification.
+CryptoTZ/TZ-72-km1-v3.md - its messages alone, its rule, money, stops, reading and requests unchanged; its fourth for
+CryptoTZ/TZ-77-km1-v4.md - a state that ends by itself a hold and never a stop, its rule, size, money and reading
+unchanged. The TZ is the specification.
 """
 
 import ast
@@ -131,14 +138,14 @@ TZ58_NAMES = ["ED_P", "ED_L", "ED_D", "ED_I", "_ed_x", "ED_GY", "ED_GX", "ED_G",
               "said", "UUID_ANY", "HEX_LONG", "os_release", "key_fingerprints"]
 TZ56_NAMES = ["C60", "ALPHA_INV", "dec60", "bet_log", "threshold", "reading"]
 K2_NAMES = ["ATTESTED", "ATTEST_MARGIN_S", "CAPTURE_MARK", "CENTICENT", "CLOSE_GUARD_S", "Conn4", "HOST_KEY_DIR",
-            "Journal", "KALSHI_HOST_KEY", "KEYBOARD", "LATE_S", "LIVE_HOSTNAME", "LIVE_HOST_KEY", "LOOKAHEAD_S",
+            "Journal", "KALSHI_HOST_KEY", "LATE_S", "LIVE_HOSTNAME", "LIVE_HOST_KEY", "LOOKAHEAD_S",
             "Link", "PRIMARY", "SETTLE_LAG_S", "SHARD", "TAKER", "Tg", "TgError", "WINDOW_S", "append_order",
             "chat_commands", "check_reading", "day_end", "day_text", "disk_available", "ensure_dir", "event_part",
             "fee_model", "file_state", "fill_row", "first_label", "floors", "fr", "fx", "host_keys", "in_window",
             "iso_epoch", "key_of", "kh_checks", "ledger", "load_json", "market_end", "market_ok", "mem_available",
             "meminfo", "peak_line", "positions_of", "private_file_ok", "prove_paths", "proved", "read_chat",
             "read_text", "read_token", "recon_reading", "resolve4", "series_allowed", "series_of", "settle_row",
-            "start_chats", "stop_record", "sub_cash", "tg_command", "units_of", "usd", "usd_signed", "utc",
+            "start_chats", "stop_record", "sub_cash", "units_of", "usd", "usd_signed", "utc",
             "write_atomic", "write_private", "write_stop", "x_of"]
 
 
@@ -193,6 +200,10 @@ D_E, D_N = Fr(1, 100), Fr(1, 100)        # the alternatives: +2 cents (EARN) and
 CAP_E, CAP_N = Fr(1, 2) / M_E, Fr(1, 2) / (1 - M_N)   # 1 and 100/99: every factor at least 1/2
 CHECK_EVERY = 100                        # the reading is made at every 100th unit
 OPEN_SHOWN = 10                          # the positions not yet settled a stop or «Статус» names, at most
+TRADES_DONE, TRADES_OPEN, NAME_MAX = 15, 8, 80   # «Сделки» (TZ-77): the last settled and the last bought it names, and
+                                         # the letters of a market's name
+KEYBOARD = {"keyboard": [[{"text": "Стоп"}, {"text": "Статус"}, {"text": "Сделки"}]], "resize_keyboard": True,
+            "is_persistent": True}       # K2's buttons and «Сделки»
 
 # cadences and bounds
 SCAN_S, BOOK_S, LEDGER_S, TG_POLL_S = 300, 5, 60, 5
@@ -205,11 +216,17 @@ NIGHT_H, EVENING_H = (23, 8), 21         # a reminder ahead of the end never in 
 CASH_FRESH_S = 600                       # the cash a message shows read longer ago than this carries its instant
 READS, READ_GAP_S = 30, 1.0              # the reads of an order, a fill and the cash after a write
 LIST_GRACE_S = 30                        # an order younger than this missing from the resting orders is not yet gone
-PENDING_MAX_S = 600                      # a fill unconfirmed this long stops the unit
+PENDING_MAX_S = 600                      # the venue's records apart this long, no lag of Kalshi's explaining them,
+                                         # or its account unread this long, hold the unit (TZ-77)
+LAG_MAX_S = 86400                        # apart by Kalshi's own lag - a fill, a settlement or an order's record not yet
+                                         # listed - they hold it only after this long
 RECON_TOL, RECON_STRIKES = Fr(1, 100), 3
-HOLD_MAX_S = 1800                        # a hold this long - its bids cancelled, none placed - stops it UNRECONCILED
+HOLD_MAX_S = 1800                        # a hold still standing after this long: the Boss told once more, no stop
+ROOM_OVER, ROOM_WARN = 500000000, 1000000000   # bytes over DISK_FLOOR: a hold for the room ends at the first, and the
+                                         # Boss is told once a day under the second
 ATTEST_FRESH_S = 7200                    # the attestation's reader's record older than this is not read
 PRUNE_LOST_S = 86400                     # a lost order leaves memory this long after its window's end
+PRUNE_EMPTY_S = 3600                     # a final, empty one this long: the resting orders may list it late (TZ-77)
 REPROVE_READS = 300                      # the reprove's reads of the ledger, BALANCE_GAP_S apart: Kalshi's settlement lag
 SCAN_PAGES, PAGE_MARKETS, PAGE_BYTES = 144, 1000, 1947118   # the listing of 2026-11-30 (map section 6): its pages
 SCAN_TEST_PAGES = 24                     # the self-test's pass: its candidates' share of memory, measured
@@ -440,7 +457,8 @@ def frozen(svc=None):
                                   "FEE_TYPES": FEE_TYPES, "MEM_FLOOR": MEM_FLOOR, "DISK_FLOOR": DISK_FLOOR,
                                   "MEM_READS": MEM_READS, "MEM_WAIT_S": MEM_WAIT_S, "REFUSED": REFUSED, "out": out,
                                   "frozen": lambda: frozen()[:2], "M_E": M_E, "M_N": M_N, "D_E": D_E, "D_N": D_N,
-                                  "CAP_E": CAP_E, "CAP_N": CAP_N, "RECON_TOL": RECON_TOL})
+                                  "CAP_E": CAP_E, "CAP_N": CAP_N, "RECON_TOL": RECON_TOL,
+                                  "KEYBOARD": KEYBOARD, "tg_command": tg_command})
     return RULES["k"], RULES["t"], RULES["r"]
 
 
@@ -592,8 +610,8 @@ def create_kind(status, doc):
         return "crossed"
     if status == 429 or (status == 409 and code in ("market_inactive", "trading_is_paused", "exchange_is_paused")):
         return "none"
-    if status in (0, 408) or status >= 500:
-        return "unknown"
+    if status in (0, 408) or status >= 500 or code == "order_in_progress":
+        return "unknown"                 # the last from 2026-12-24: a create Kalshi holds already, looked up (TZ-77)
     return "refused-series-day" if status == 403 else "refused-market"
 
 # ---- the unit's orders and keys - pure ------------------------------------------------------------------------------
@@ -617,14 +635,14 @@ def final_empty(o):
 
 
 def dead(o, now):
-    """Whether an order of ours can matter no more: final and empty with its window ended PENDING_MAX_S before now, or
+    """Whether an order of ours can matter no more: final and empty with its window ended PRUNE_EMPTY_S before now, or
     lost - sent and never found - with its window ended PRUNE_LOST_S before now, when no fill of it can be listed. No
     fill, cancel, key, reserve or reading reads it again. Pure but for K2's fx."""
     w = o.get("wend")
     if not isinstance(w, (int, float)):
         return False
     if final_empty(o):
-        return now > w + PENDING_MAX_S
+        return now > w + PRUNE_EMPTY_S
     return o.get("status") == "lost" and now > w + PRUNE_LOST_S
 
 
@@ -710,6 +728,15 @@ def num(x):
     return isinstance(x, (int, float)) and not isinstance(x, bool)
 
 
+def tg_command(text):
+    """A message's command: stop, status, trades, start, or other - K2's commands and «Сделки» (TZ-77). Pure."""
+    t = " ".join((text or "").split()).casefold()
+    if t.startswith("/start"):
+        return "start"
+    return {"стоп": "stop", "/stop": "stop", "stop": "stop", "статус": "status", "/status": "status",
+            "status": "status", "сделки": "trades", "/trades": "trades", "trades": "trades"}.get(t, "other")
+
+
 def slot_of(now):
     """The results digest's instant at or before `now`: the last of DIGEST_HOURS UTC passed, today's or the day
     before's, epoch seconds. Pure."""
@@ -729,6 +756,11 @@ def quiet(t):
     return eve if eve <= t else eve - 86400
 
 
+def asleep(t):
+    """Whether an instant lies in the Boss's night in Batumi, NIGHT_H, when no message sounds (TZ-77). Pure."""
+    return not NIGHT_H[1] <= (t + BATUMI_S) % 86400 / 3600 < NIGHT_H[0]
+
+
 def clock_text(t, now):
     """An instant as the Boss reads it: HH:MM UTC with Batumi's beside it, each with its date where that is not its
     own today at `now`. Pure."""
@@ -744,6 +776,21 @@ class Stop(Exception):
     def __init__(self, reason, detail=""):
         super().__init__(reason)
         self.reason, self.detail = reason, detail
+
+
+class Wait(Exception):
+    """A state that ends by itself - Kalshi's refusal of the key, its account unread, the host's clock (TZ-77): the
+    unit holds, and never stops for it."""
+
+    def __init__(self, reason, detail=""):
+        super().__init__(reason)
+        self.reason, self.detail = reason, detail
+
+
+HELD = {"UNRECONCILED": "баланс Kalshi расходится с учётом бота",        # a hold's ground as the Boss reads it
+        "UNCONFIRMED": "записи Kalshi не сходятся между собой", "AUTH": "Kalshi не принимает ключ бота",
+        "CLOCK": "часы сервера расходятся с часами Kalshi", "READ": "Kalshi не отвечает на чтение счёта",
+        "DISK": "на диске сервера бота мало места"}
 
 
 class Term(Exception):
@@ -785,7 +832,8 @@ class Unit:
         self.placed_now = 0
         self.strikes = collections.Counter()
         self.last_counts, self.last_balance = None, None
-        self.mismatch = {}
+        self.mismatch, self.late, self.lag = {}, [], {}
+        self.read_t, self.loaded = clock(), False
         self.stop_reason = None
         self.series_dirty = False
         self.last_coid = None
@@ -884,7 +932,7 @@ class Unit:
             self.strikes["auth"] += 1
             self.j.write("refused", path=path, status=401, said=self.K.said(r.doc) if r.doc else r.err)
             if self.strikes["auth"] >= AUTH_STRIKES:
-                raise Stop("AUTH", "Kalshi refused the key %d times running" % AUTH_STRIKES)
+                raise Wait("AUTH", "Kalshi refused the key %d times running" % self.strikes["auth"])
         elif r.status in (200, 201, 204):
             self.strikes["auth"] = 0
             self.clock_check(r.headers)
@@ -901,7 +949,7 @@ class Unit:
         if abs(self.clock() - t) > CLOCK_SKEW_S + 1:
             self.strikes["clock"] += 1
             if self.strikes["clock"] >= CLOCK_STRIKES:
-                raise Stop("CLOCK", "the host's clock %d s from Kalshi's" % round(self.clock() - t))
+                raise Wait("CLOCK", "the host's clock %d s from Kalshi's" % round(self.clock() - t))
         else:
             self.strikes["clock"] = 0
 
@@ -1138,6 +1186,8 @@ class Unit:
     # -- the scan: a pass over the markets ending within LOOKAHEAD_S, then one bid a key ----------------------------
 
     def scan_pass(self):
+        if self.st.get("hold") is not None:
+            return                       # a hold places nothing: no listing is read for it (TZ-77)
         if not self.trading():
             self.j.write("scan", trading=False)
             return
@@ -1232,7 +1282,8 @@ class Unit:
     def ingest(self, fills, settles):
         """The venue's new fills and settlements: each one of ours or the unit stops; a fill of ours that took
         liquidity stops it. A fill of an order of ours whose create's answer was lost is its own where its market is
-        that order's."""
+        that order's. A settlement of a market where an order of ours stands, listed before the fill of it, waits for
+        that fill: it is read again at every cycle (TZ-77)."""
         oids = {o["oid"]: c for c, o in self.orders.items() if o.get("oid")}
         for f in fills or ():
             if f["id"] in self.fills:
@@ -1253,8 +1304,9 @@ class Unit:
                          fee=str(f["fee"]), oid=self.K.mask(f["oid"]))
             self.hour["fills"] += 1
         held = {o["ticker"] for o in self.orders.values() if o.get("oid") in self.ingested()}
+        ours = {o.get("ticker") for o in self.orders.values()}
         for s in settles or ():
-            if s["ticker"] in self.settles:
+            if s["ticker"] in self.settles or s["ticker"] in ours and s["ticker"] not in held:
                 continue
             if s["ticker"] not in held:
                 raise Stop("FOREIGN", "a settlement of %s, not a market the unit holds" % s["ticker"])
@@ -1284,9 +1336,28 @@ class Unit:
             if o.get("status") == "live" and o.get("oid") not in resting and now - o.get("t", now) > LIST_GRACE_S:
                 self.note(c, status="gone", gone_t=now)
 
+    def whole(self):
+        """Every order of ours gone from the resting orders, or not yet seen gone, whose fills fill it whole: closed by
+        them. Kalshi may list an order's record long after its fill and the cash - more than ten minutes, 2026-12-19 -
+        and an order filled whole has nothing more for its record to say; a closed order whose fills are more than its
+        record said is closed by its fills too (TZ-77)."""
+        ing = self.ingested()
+        for c, o in list(self.orders.items()):
+            st = o.get("status")
+            if st not in ("live", "gone", "closed") or o.get("oid") not in ing:
+                continue
+            got = ing[o["oid"]][0]
+            if got > (self.R.fx(o.get("fill")) or Fr(0)) if st == "closed" else got >= self.R.fx(o["count"]):
+                self.note(c, status="closed", fill=str(got), closed_t=self.clock(), by="fills")
+                self.j.write("closed", coid=c, ticker=o["ticker"], fill=str(got), status="by its fills")
+
     def resolve(self, reads=1):
-        """Every order of ours gone from the resting orders: its record read - closed with its fill where it rests no
-        more, live where it rests; one gone PENDING_MAX_S with no record stops the unit."""
+        """Every order of ours gone from the resting orders: closed by its fills where they fill it whole (whole); else
+        its record read - closed with its fill where it rests no more, live where it rests. One with no record waits:
+        its key takes no bid and its money is counted at its most (at_risk), and it holds and stops nothing; its
+        window ended PRUNE_LOST_S before, no fill of it can be listed any more, and it is closed with the fills it has
+        (TZ-77)."""
+        self.whole()
         for c, o in list(self.orders.items()):
             if o.get("status") != "gone" or not o.get("oid"):
                 continue
@@ -1297,86 +1368,135 @@ class Unit:
                 self.j.write("closed", coid=c, ticker=o["ticker"], fill=str(fill), status=f.get("status"))
             elif f is not None:
                 self.note(c, status="live")
-            elif self.clock() - o.get("gone_t", self.clock()) > PENDING_MAX_S:
-                raise Stop("UNCONFIRMED", "the record of %s's order %s not found for %d s" % (
-                    o["ticker"], self.K.mask(o["oid"]), PENDING_MAX_S))
+            elif self.clock() > o.get("wend", self.clock()) + PRUNE_LOST_S:
+                got = self.ingested().get(o["oid"], (Fr(0), Fr(0)))[0]
+                self.note(c, status="closed", fill=str(got), closed_t=self.clock(), by="window")
+                self.j.write("closed", coid=c, ticker=o["ticker"], fill=str(got), status="no record")
+            elif self.clock() - o.get("gone_t", self.clock()) > PENDING_MAX_S and "norec" not in o:
+                self.note(c, norec=self.clock())
+                self.j.write("norecord", coid=c, ticker=o["ticker"], oid=self.K.mask(o["oid"]),
+                             s=round(self.clock() - o["gone_t"]))
 
-    def agree(self, what, ok):
-        """A disagreement between the venue's records held to PENDING_MAX_S, then a stop."""
-        if ok:
-            self.mismatch.pop(what, None)
-            return
-        since = self.mismatch.setdefault(what, self.clock())
-        if self.clock() - since > PENDING_MAX_S:
-            raise Stop("UNCONFIRMED", "%s: the venue's records apart for %d s" % (what, PENDING_MAX_S))
+    def unanswered(self):
+        """Every order sent whose answer was lost - its request met a refusal or a restart: looked up by its client id,
+        and lost where it is not found."""
+        for c, o in list(self.orders.items()):
+            if o.get("status") in ("sent", "unknown"):
+                f = self.find_order(o["ticker"], coid=c)
+                if f is None:
+                    self.note(c, status="lost", why="sent, its answer lost, and not found")
+                else:
+                    self.adopt(c, f)
 
     def confirm(self, positions):
         """Each order's fill as the venue records it - a live order's in the resting orders, a closed one's final -
-        against the fills of it ingested; each market's position against the fills on it."""
-        ing = self.ingested()
+        against the fills of it ingested; each market's position against the fills on it. What stands apart, and since
+        when, is `mismatch`; `late` what has stood so past PENDING_MAX_S - past LAG_MAX_S where Kalshi's own lag
+        explains it: a fill its order's record already counts, a position gone whole with its settlement not yet
+        listed, a position on a market where an order of ours is open or its fills not all listed; `lag` the markets
+        whose rows Kalshi still owes - these, and every order gone with no record - beside which the cash may stand
+        apart, each with the instant its missing rows may be as old as: the order's own (TZ-77)."""
+        ing, now, apart, moving, owed = self.ingested(), self.clock(), {}, set(), {}
+
+        def agree(what, ok, lag):
+            if not ok:
+                apart[what] = (self.mismatch[what][0] if what in self.mismatch else now, lag)
+
+        def owe(o):
+            owed[o["ticker"]] = min(owed.get(o["ticker"], now), o.get("t", now))
+
         for c, o in self.orders.items():
-            if not o.get("oid") or o.get("status") not in ("live", "closed"):
+            if o.get("status") in OPEN:
+                moving.add(o["ticker"])
+            if o.get("status") == "gone":
+                owe(o)
+            if not o.get("oid") or o.get("status") not in ("live", "closed") or o.get("by"):
                 continue
             venue = self.R.fx(o.get("fill") if o["status"] == "closed" else o.get("seen_fill")) or Fr(0)
             got = ing.get(o["oid"], (Fr(0), Fr(0)))[0]
-            self.agree("order " + c, got == venue if o["status"] == "closed" else got >= venue)
+            if got < venue:
+                moving.add(o["ticker"])
+                owe(o)
+            agree("order " + c, got == venue if o["status"] == "closed" else got >= venue, got < venue)
         if positions is None:
-            return
-        net = collections.defaultdict(lambda: Fr(0))
-        for f in self.fills.values():
-            net[f["ticker"]] += f["count"] if f["side"] == "yes" else -f["count"]
-        for t in set(net) | set(positions):
-            if t not in self.settles:
-                self.agree("position " + t, (positions.get(t) or Fr(0)) == net.get(t, Fr(0)))
+            apart.update({w: v for w, v in self.mismatch.items() if w.startswith("position ")})
+        else:
+            net = collections.defaultdict(lambda: Fr(0))
+            for f in self.fills.values():
+                net[f["ticker"]] += f["count"] if f["side"] == "yes" else -f["count"]
+            for t in set(net) | set(positions):
+                if t not in self.settles:
+                    p = positions.get(t) or Fr(0)
+                    agree("position " + t, p == net.get(t, Fr(0)), p == 0 or t in moving)
+        for w, (since, lag) in apart.items():
+            if lag and w.startswith("position "):
+                owed.setdefault(w[9:], since)
+        self.mismatch, self.lag = apart, owed
+        self.late = sorted(w for w, (since, lag) in apart.items()
+                           if now - since > (LAG_MAX_S if lag else PENDING_MAX_S))
 
     def reconcile(self):
         """The cash of subaccount SUB against B0 less OUT plus BACK, within the tolerance. A read apart strikes only
-        while both the venue's fills and settlements and the cash stand where they stood at the read before - records
-        or cash in motion are Kalshi's lag, which clears itself, as a deposit does not (map section 7 items 226 and
-        238 (2)). RECON_STRIKES such reads since the last that reconciled hold the unit - every resting order of
-        subaccount SUB cancelled, none placed - until a read reconciles; a hold of HOLD_MAX_S stops it UNRECONCILED
-        (TZ-71)."""
+        while both the venue's fills and settlements and the cash stand where they stood at the read before and
+        Kalshi owes no row that could explain it (lag, SIZE a market at most; TZ-77) - records or cash in motion are
+        its lag, which clears itself, as a deposit does not (map section 7 items 226 and 238 (2)). RECON_STRIKES such
+        reads since the last that reconciled hold the unit, until a read reconciles (TZ-71), however long (TZ-77).
+        Returns whether this read reconciled, or stood apart by no more than those rows: None where the cash was not
+        read or an order's answer is unknown."""
         if any(o.get("status") in ("sent", "unknown") for o in self.orders.values()):
-            return
+            return None
         self.balance = self.read_balance()
         if self.balance is not None:             # the cash as Kalshi reports it, for the Boss's messages (TZ-72)
             self.st["cash"], self.st["cash_t"] = str(self.balance), self.clock()
         ok, diff = self.R.recon_reading(self.balance, self.b0(), self.led(), len(self.fills) + len(self.settles))
         counts = (len(self.fills), len(self.settles))
         if ok is False:
-            still = counts == self.last_counts and self.balance == self.last_balance
+            ok = self.owes(diff)
+            still = counts == self.last_counts and self.balance == self.last_balance and not ok
             if still:
                 self.strikes["recon"] += 1
             self.j.write("recon", ok=False, diff=str(diff), strikes=self.strikes["recon"], lag=not still)
-            if self.strikes["recon"] >= RECON_STRIKES and self.st.get("hold") is None:
-                self.hold(diff)
-            h = self.st.get("hold")
-            if h is not None and self.clock() - h["t"] >= HOLD_MAX_S:
-                raise Stop("UNRECONCILED", "the cash %s from the unit's money, held %d s" % (
-                    self.R.usd(diff, 4), round(self.clock() - h["t"])))
+            if still and self.strikes["recon"] >= RECON_STRIKES:
+                self.hold("UNRECONCILED", str(diff), "на %s $" % self.R.usd_signed(diff, 4))
         elif ok:
             self.strikes["recon"] = 0
-            if self.st.get("hold") is not None:
-                self.unhold()
         self.last_counts, self.last_balance = counts, self.balance
+        return ok
 
-    def hold(self, diff):
-        """The hold: every resting order of subaccount SUB cancelled, the hold recorded in the state, the Boss told -
-        no order is placed while it stands; the resting orders' records read as after a pause."""
+    def owes(self, diff):
+        """Whether the rows Kalshi still owes (lag) could explain the cash apart by `diff`: SIZE a market at most, over
+        the tolerance (TZ-77)."""
+        return bool(self.lag) and abs(diff) <= SIZE * len(self.lag) + RECON_TOL + self.R.CENTICENT * (
+            len(self.fills) + len(self.settles))
+
+    def hold(self, reason, detail="", said=""):
+        """The hold: every resting order of subaccount SUB cancelled, the hold and its ground recorded in the state, the
+        Boss told once, without a sound - it asks nothing of him; `said` his words for the detail. No order is placed
+        and no listing read while it stands; a ledger read whole ends it (ledger_cycle). One hold at a time: its first
+        ground is the one told."""
+        if self.st.get("hold") is not None:
+            return
         r = self.k.call("DELETE", "/portfolio/events/orders", query={"subaccount": SUB})
-        self.st["hold"] = {"t": self.clock(), "diff": str(diff), "cancel_all": r.status}
-        self.j.write("hold", diff=str(diff), cancel_all=r.status)
+        self.st["hold"] = {"t": self.clock(), "reason": reason, "detail": detail, "cancel_all": r.status}
+        self.j.write("hold", reason=reason, detail=detail, cancel_all=r.status)
         self.save()
-        self.report("KM1 · пауза: баланс Kalshi расходится с учётом бота на %s $, и Kalshi три чтения не показывал "
-                    "ничего нового. Заявки сняты, новых нет; бот сверяется каждую минуту и продолжит сам, когда "
-                    "сойдётся. Не сойдётся за %d минут — остановится." % (self.R.usd_signed(diff, 4), HOLD_MAX_S // 60))
+        self.report("KM1 · пауза: %s%s. %s, новых нет; купленное держится. Бот сверяется каждую минуту и продолжит "
+                    "сам — от вас ничего не нужно." % (
+                        HELD.get(reason, reason), " " + said if said else "", "Заявки сняты" if r.status == 204 else
+                        "Снять заявки пока не удалось, бот повторит"), silent=True)
 
     def unhold(self):
         h = self.st.pop("hold")
-        self.j.write("unhold", s=round(self.clock() - h["t"], 1))
+        self.j.write("unhold", reason=h.get("reason"), s=round(self.clock() - h["t"], 1))
+        self.due["scan"] = 0                 # its bids are placed again at once
         self.save()
-        self.report("KM1 · пауза снята: баланс сошёлся через %d с. Бот снова ставит заявки." % round(
-            self.clock() - h["t"]))
+        self.report("KM1 · пауза снята через %d мин: всё сошлось. Бот снова ставит заявки." % math.ceil(
+            (self.clock() - h["t"]) / 60), silent=True)
+
+    def room(self):
+        """Whether `/` has the room to go on: over DISK_FLOOR, and ROOM_OVER more to end a hold made for it."""
+        over = ROOM_OVER if (self.st.get("hold") or {}).get("reason") == "DISK" else 0
+        return self.R.disk_available() >= DISK_FLOOR + over
 
     def queue(self, resting):
         """The queue position of each resting order of ours, read once, at the first ledger read that lists it -
@@ -1396,14 +1516,22 @@ class Unit:
                 self.note(c, q0=str(q[self.orders[c]["oid"]]), q0_t=self.clock())
 
     def ledger_cycle(self):
+        """The venue's records of the account read whole, ingested and confirmed, the cash reconciled. Unread for
+        PENDING_MAX_S, or apart too long (late), they hold the unit; read whole with nothing late, the cash
+        reconciled, the clock and the room held, they end a hold; while one stands, every bid still on the book is
+        cancelled again. The fills are read back to the oldest order whose rows Kalshi still owes (lag; TZ-77)."""
         start = self.st["start_ts"]
-        fills = self.read_fills(max(start - 60, self.st.get("fills_ts", start) - 3600))
+        fills = self.read_fills(max(start - 60, min([self.st.get("fills_ts", start), *self.lag.values()]) - 3600))
         settles = self.read_settles(max(start - 60, self.st.get("settles_ts", start) - 86400))
         positions = self.read_positions()
         resting = self.read_resting()
         if fills is None or settles is None or resting is None:
             self.j.write("ledger", read=False)
+            if self.clock() - self.read_t > PENDING_MAX_S:
+                raise Wait("READ", "")
             return
+        self.read_t, was = self.clock(), self.st.get("hold")
+        self.unanswered()
         self.ingest(fills, settles)
         if fills:
             self.st["fills_ts"] = max(self.st.get("fills_ts", start), max(f["t"] for f in fills))
@@ -1415,7 +1543,14 @@ class Unit:
         self.confirm(positions)
         self.positions = positions if positions is not None else self.positions
         self.queue(resting)
-        self.reconcile()
+        ok = self.reconcile()
+        if self.late:
+            self.hold("UNCONFIRMED", self.late[0])
+        elif ok is True and self.st.get("hold") is not None and not self.strikes["clock"] and self.room():
+            self.unhold()
+        if resting and was is not None and self.st.get("hold") is was:       # its cancel not taken before: again
+            r = self.k.call("DELETE", "/portfolio/events/orders", query={"subaccount": SUB})
+            self.j.write("cancel_all", http=r.status, resting=len(resting))
         self.prune()
         led = self.led()
         if led["realized"] >= self.ceil() - 1:
@@ -1475,8 +1610,13 @@ class Unit:
         """The location attestation's reminders, each with a sound and once an end (TZ-72): a day and three hours
         before it ends - each moved back out of Batumi's night (quiet) - and at the cut-off, ATTEST_MARGIN_S before
         it, when Sports, Elections and Entertainment are cancelled and skipped; the latest one due alone, those before
-        it counted told. No request."""
-        exp, now = self.st.get("attest_exp"), self.clock()
+        it counted told. And a hold still standing HOLD_MAX_S after it began, told once more, without a sound (TZ-77).
+        No request."""
+        exp, now, h = self.st.get("attest_exp"), self.clock(), self.st.get("hold")
+        if h is not None and not h.get("told") and now - h["t"] >= HOLD_MAX_S:
+            h["told"] = True
+            self.report("KM1 · пауза длится уже %d мин: %s. Бот ждёт дальше и продолжит сам — от вас ничего не нужно." % (
+                (now - h["t"]) // 60, HELD.get(h.get("reason"), HELD["UNRECONCILED"])), silent=True)
         if not num(exp):
             return
         due = [s for s, at in (("day", quiet(exp - REMIND_S)), ("3h", quiet(exp - REMIND_LAST_S)),
@@ -1496,14 +1636,21 @@ class Unit:
                             int((exp - now + 1800) // 3600), end, cut))
 
     def health(self):
-        avail = self.R.disk_available()
+        """The room on `/`: under DISK_FLOOR a hold; under ROOM_WARN over it the Boss told, once a day (TZ-77)."""
+        avail, day = self.R.disk_available(), int(self.clock() // 86400)
         if avail < DISK_FLOOR:
-            raise Stop("DISK", "%d bytes available on /" % avail)
+            self.hold("DISK", "%d bytes available on /" % avail, "— %s ГБ" % self.R.usd(Fr(avail, 10 ** 9)))
+        elif avail < DISK_FLOOR + ROOM_WARN and self.st.get("room_day") != day:
+            self.st["room_day"] = day
+            self.report("KM1 · на диске сервера бота осталось %s ГБ. Ниже %s ГБ бот встанет на паузу. Попросите "
+                        "архитектора студии освободить место." % (self.R.usd(Fr(avail, 10 ** 9)),
+                                                                  self.R.usd(Fr(DISK_FLOOR, 10 ** 9))))
 
     def report(self, text, silent=False):
-        """One message to the Boss's pinned chat: True where Telegram took it; a refusal journalled, never raised."""
+        """One message to the Boss's pinned chat, without a sound where `silent` or in his night: True where Telegram
+        took it; a refusal journalled, never raised."""
         try:
-            self.tg.send(text, silent=silent)
+            self.tg.send(text, silent=silent or asleep(self.clock()))
             return True
         except self.R.TgError as exc:
             self.j.write("tg", error=str(exc)[:200])
@@ -1574,6 +1721,9 @@ class Unit:
                      if x["count"] else ""),
                  "Под риском: %s $ из лимита %s $" % (R.usd(self.at_risk()), R.usd(self.ceil(), 0)),
                  self.reading_line()]
+        if self.st.get("hold") is not None:
+            lines.append("Пауза с %s: %s" % (clock_text(self.st["hold"]["t"], now), HELD.get(
+                self.st["hold"].get("reason"), HELD["UNRECONCILED"])))
         exp, src = self.st.get("attest_exp"), self.st.get("attest_src")
         if not (num(exp) and now < exp - R.ATTEST_MARGIN_S):
             lines.append("Спорт, выборы, развлечения пропускаются: %s" % (
@@ -1584,6 +1734,8 @@ class Unit:
     def status_text(self):
         """«Статус»: the positions not yet settled by their count and their sum, never their list - the Boss's request
         of 2026-12-07 - and the cash line beside them (TZ-72). No request."""
+        if not self.loaded:              # a start whose reads Kalshi has not served: no figure to give yet (TZ-77)
+            return "KM1 · Kalshi · счёт ещё не прочитан: Kalshi не отвечает. Бот ждёт и начнёт сам."
         R, x = self.R, self.tally()
         exp = self.st.get("attest_exp")
         live = [o for o in self.orders.values() if o.get("status") == "live" and o.get("kind") == "bid"]
@@ -1603,7 +1755,8 @@ class Unit:
                  "Под риском: %s $ из лимита %s $" % (R.usd(self.at_risk()), R.usd(self.ceil(), 0)),
                  self.reading_line(),
                  "Сверка с балансом: %s" % (
-                     "пауза с %s UTC, заявки сняты" % R.utc(self.st["hold"]["t"])[11:16]
+                     "пауза с %s: %s" % (clock_text(self.st["hold"]["t"], self.clock()), HELD.get(
+                         self.st["hold"].get("reason"), HELD["UNRECONCILED"]))
                      if self.st.get("hold") is not None else "да" if self.strikes["recon"] == 0 else
                      "расходится, %d чтения" % self.strikes["recon"]),
                  "Спорт, выборы, развлечения: %s" % (
@@ -1627,6 +1780,52 @@ class Unit:
         if len(ps) > limit:
             found.append("… и ещё %d" % (len(ps) - limit))
         return found
+
+    def names(self, tickers):
+        """The markets' names as Kalshi's own pages show them, one read, at most NAME_MAX letters each, with the part of
+        the event that names the game or the day: {ticker: name}; a market not read is absent."""
+        r = self.k.call("GET", "/markets", query={"tickers": ",".join(tickers), "limit": 100})
+        found, rows = {}, r.doc.get("markets") if r.status == 200 and isinstance(r.doc, dict) else None
+        for m in rows if isinstance(rows, list) else ():
+            title, sub = (" ".join(str(m.get(k) or "").replace("**", "").split()) for k in ("title", "yes_sub_title"))
+            if title and isinstance(m.get("ticker"), str):
+                found[m["ticker"]] = "%s [%s]" % ((title if not sub or sub in title else "%s · %s" % (title, sub))[
+                    :NAME_MAX], self.R.event_part(m["ticker"]))
+        return found
+
+    def trades_text(self):
+        """«Сделки»: the trades themselves, for the Boss, whose app shows no numbered subaccount (TZ-77) - the last
+        day's settled, their count, won, lost and sum; the last TRADES_DONE settled and the last TRADES_OPEN bought
+        and waiting, newest first: the instant, the market's name, the side and its price, the result. From the
+        unit's own ledger, and one read of the names; it changes nothing."""
+        if not self.loaded:
+            return self.status_text()
+        R, now, ps, bought = self.R, self.clock(), self.positions_held(), {}
+        for f in self.fills.values():
+            bought[f["ticker"]] = max(bought.get(f["ticker"], 0), f["t"])
+        done = sorted((p for p in ps if p["settled"] is not None), key=lambda p: -p["settled"])
+        wait = sorted((p for p in ps if p["settled"] is None), key=lambda p: -bought[p["ticker"]])
+        day = [p["revenue"] - p["cost"] for p in done if p["settled"] > now - 86400]
+        shown = [p["ticker"] for p in done[:TRADES_DONE] + wait[:TRADES_OPEN]]
+        name = self.names(shown) if shown else {}
+
+        def line(t, p, tail=""):
+            u, b = (datetime.datetime.fromtimestamp(float(t) + x, datetime.timezone.utc) for x in (0, BATUMI_S))
+            return "%s (%s) %s — «%s» по %s $%s" % (
+                u.strftime("%d.%m %H:%M"), b.strftime("%H:%M"), name.get(p["ticker"], p["ticker"]),
+                {"yes": "да", "no": "нет"}.get(p["side"], p["side"]), R.usd(p["price"]), tail)
+
+        won = sum(1 for x in day if x > 0)
+        lines = ["KM1 · сделки, по 0,10 контракта · время UTC, в скобках Батуми",
+                 "За 24 часа рассчитано %d: выиграли %d, проиграли %d, итог %s $" % (
+                     len(day), won, len(day) - won, R.usd_signed(sum(day, Fr(0)))), "",
+                 "Рассчитано — последние %d из %d:" % (min(len(done), TRADES_DONE), len(done))]
+        lines += [line(p["settled"], p, " → %s %s $" % (
+            "выиграла" if p["revenue"] > p["cost"] else "проиграла", R.usd_signed(p["revenue"] - p["cost"], 4)))
+            for p in done[:TRADES_DONE]]
+        lines += ["", "Куплено, ждёт расчёта — последние %d из %d:" % (min(len(wait), TRADES_OPEN), len(wait))]
+        lines += [line(bought[p["ticker"]], p) for p in wait[:TRADES_OPEN]]
+        return "\n".join(lines)
 
     def digests(self):
         """The hour's counts into the journal, no message - the hourly digest and the day's summary gone; the results
@@ -1652,7 +1851,8 @@ class Unit:
     # -- Telegram: the Boss's commands ----------------------------------------------------------------------------
 
     def poll(self, wait):
-        """The pinned chat's commands since the last read: «Стоп» sets the stop, «Статус» and /start answer."""
+        """The pinned chat's commands since the last read: «Стоп» sets the stop, «Статус», /start and «Сделки»
+        answer."""
         if wait == 0 and self.clock() < self.due["tg"]:
             return
         self.due["tg"] = self.clock() + TG_POLL_S
@@ -1672,6 +1872,8 @@ class Unit:
                 self.stop_reason = "Стоп"
             elif cmd in ("status", "start"):
                 self.report(self.status_text())
+            elif cmd == "trades":
+                self.report(self.trades_text())
         self.save()
 
     # -- the stop --------------------------------------------------------------------------------------------------
@@ -1724,16 +1926,12 @@ class Unit:
     def load_venue(self):
         """The venue's records since the unit's start, read whole: every order sent with no answer looked up by its
         client id, the resting orders swept, the fills and settlements ingested, every order gone resolved."""
-        for c, o in list(self.orders.items()):
-            if o.get("status") in ("sent", "unknown"):
-                f = self.find_order(o["ticker"], coid=c)
-                if f is None:
-                    self.note(c, status="lost", why="sent before a restart and not found")
-                else:
-                    self.adopt(c, f)
+        self.unanswered()
         start = self.st["start_ts"]
         resting, fills, settles = self.read_resting(), self.read_fills(start - 60), self.read_settles(start - 60)
-        assert fills is not None and settles is not None and resting is not None, "the venue's records did not read"
+        if fills is None or settles is None or resting is None:
+            raise Wait("READ", "")
+        self.read_t = self.clock()
         self.ingest(fills, settles)
         if fills:
             self.st["fills_ts"] = max(f["t"] for f in fills)
@@ -1744,6 +1942,44 @@ class Unit:
         self.resolve()
 
     def step(self):
+        """One turn of the loop; a state met in it that ends by itself holds the unit (Wait), its reports and the
+        Boss's commands going on (TZ-77)."""
+        try:
+            self.turn()
+        except Wait as w:
+            self.hold(w.reason, w.detail)
+            self.idle()
+
+    def idle(self):
+        """A turn with nothing read of the venue: the reports, the state, the Boss's commands, a short poll."""
+        self.digests()
+        self.remind()
+        self.save()
+        self.due["tg"] = 0
+        self.poll(TG_POLL_S)
+
+    def begin(self):
+        """The venue's records read at the start (load_venue): while Kalshi does not serve them, refuses the key or the
+        clock is off, the unit holds and reads them again every LEDGER_S, the Boss's commands and systemd's stop read
+        between (TZ-77)."""
+        while True:
+            try:
+                self.load_venue()
+                self.loaded = True
+                return
+            except Wait as w:
+                self.hold(w.reason, w.detail)
+            t = self.clock()
+            while self.clock() - t < LEDGER_S:
+                self.remind()
+                self.save()
+                self.due["tg"] = 0
+                self.poll(TG_POLL_S)
+                if self.stop_reason:
+                    raise Stop(self.stop_reason)
+                self.term_check()
+
+    def turn(self):
         """One turn of the loop: the commands, the ledger, the books, the scan, the attestation, the floor and the
         reports when each is due; then a short poll of the chat until the next is due."""
         now = self.clock()
@@ -1781,8 +2017,8 @@ class Unit:
     def run(self, max_loops=None):
         """The unit's loop until a stop. Returns 3 after a stop."""
         try:
-            self.load_venue()
             self.st["digest_slot"] = slot_of(self.clock())       # no digest of a slot passed while it was down
+            self.begin()
             if not isinstance(self.st.get("digest_mark"), dict):
                 self.st["digest_mark"] = self.mark(self.clock())
             self.st.pop("cash", None)            # a cash read before this start is not shown beside the positions
@@ -1793,7 +2029,7 @@ class Unit:
                 len(self.orders), len([o for o in self.orders.values() if o.get("status") == "live"]),
                 len(self.fills), len(self.settles), self.R.usd(self.at_risk())))
             self.report("KM1 запущен: ставит заявки на покупку фаворита по его лучшей цене покупки в 0,80–0,95, по "
-                        "0,10 контракта, и держит купленное до расчёта. Лимит %s $. Кнопки: «Стоп», «Статус».\n\n%s"
+                        "0,10 контракта, и держит купленное до расчёта. Лимит %s $. Кнопки: «Стоп», «Статус», «Сделки».\n\n%s"
                         % (self.R.usd(self.ceil(), 0), self.status_text()))
             loops = 0
             while max_loops is None or loops < max_loops:
@@ -1970,10 +2206,15 @@ def cross_try(u, o, tries=2):
 
 
 def final_reads(u, rec, reads=READS):
-    """After the drill: every order's record final, the fills and settlements ingested, the fills confirmed by the
-    orders' records and the positions, and the cash reconciled - at most `reads` reads BALANCE_GAP_S apart."""
+    """After the run's own stop: every order of this run's final by its record, the fills and settlements ingested, its
+    fills confirmed by the orders' records and the positions, nothing else apart but by Kalshi's own lag (confirm), and
+    the cash reconciled, or apart by no more than the rows Kalshi owes (owes; TZ-77) - at most `reads` reads
+    BALANCE_GAP_S apart. An order of before this run's whose record Kalshi does not list, or whose answer was lost,
+    waits, as the unit lets it."""
     R = u.R
     start, ok_n, diff = u.st["start_ts"], None, None
+    mine = {w for c, o in u.orders.items() if o.get("t", 0) >= rec["t"] for w in (
+        "order " + c, "position " + o["ticker"])}
     for n in range(1, reads + 1):
         for c, o in list(u.orders.items()):
             if o.get("status") in ("live", "gone") and o.get("oid"):
@@ -1982,18 +2223,14 @@ def final_reads(u, rec, reads=READS):
                     u.note(c, status="closed", fill=str(R.fr(f.get("fill_count_fp")) or Fr(0)), closed_t=u.clock())
         fills, settles, positions = u.read_fills(start - 60), u.read_settles(start - 60), u.read_positions()
         u.ingest(fills or [], settles or [])
-        ing = u.ingested()
-        agree = fills is not None and settles is not None and positions is not None and all(
-            ing.get(o["oid"], (Fr(0), Fr(0)))[0] == R.fx(o["fill"]) for o in u.orders.values()
-            if o.get("status") == "closed" and o.get("oid"))
-        net = collections.defaultdict(lambda: Fr(0))
-        for f in u.fills.values():
-            net[f["ticker"]] += f["count"] if f["side"] == "yes" else -f["count"]
-        agree = agree and all((positions.get(t) or Fr(0)) == net.get(t, Fr(0)) for t in set(net) | set(positions)
-                              if t not in u.settles)
-        closed = not [o for o in u.orders.values() if o.get("status") in OPEN]
+        u.whole()
+        u.confirm(positions)
+        agree = None not in (fills, settles, positions) and not [w for w, (_since, lag) in u.mismatch.items()
+                                                                 if not lag or w in mine]
+        closed = not [o for c, o in u.orders.items() if o.get("status") in OPEN and (
+            "order " + c in mine or o["status"] not in ("gone", "lost"))]
         okr, diff = R.recon_reading(u.read_balance(), u.b0(), u.led(), len(u.fills) + len(u.settles))
-        if agree and closed and okr:
+        if agree and closed and (okr or okr is False and u.owes(diff)):
             ok_n = n
             break
         u.sleep(BALANCE_GAP_S)
@@ -2094,7 +2331,7 @@ def prove_flow(paths, k, tg, K, T, clock=time.time, sleep=time.sleep, drill_wait
             u.stop("prove", "no «Стоп» within the drill's wait" if asked else "a check before the drill failed")
         rec["G-STOP"] = stop_ok
         rec["G-LEDGER"] = stop_ok and final_reads(u, rec)
-    except Stop as s:
+    except (Stop, Wait) as s:
         rec["stop"] = "%s %s" % (s.reason, s.detail)
         u.stop(s.reason, s.detail)
         rec["G-STOP"], rec["G-LEDGER"] = False, False
@@ -2179,6 +2416,8 @@ def reprove_flow(paths, k, tg, K, T, clock=time.time, sleep=time.sleep):
     u = Unit(paths, k, tg, T, clock=clock, sleep=sleep, max_orders=PROVE_ORDERS)
     try:
         u.load_venue()
+        if u.st.get("hold") is not None:     # a hold the code before this one left, ended where a whole read agrees
+            u.ledger_cycle()
         order_path(u, rec, sleep)
         u.save()
         u.stop("reprove", "the reprove's own stop")
@@ -2186,7 +2425,7 @@ def reprove_flow(paths, k, tg, K, T, clock=time.time, sleep=time.sleep):
         rec["G-STOP"] = sr.get("reason") == "reprove" and sr.get("cancel_all") == 204 and sr.get(
             "resting_gone") is not None
         rec["G-LEDGER"] = rec["G-STOP"] and final_reads(u, rec, REPROVE_READS)
-    except Stop as s_:
+    except (Stop, Wait) as s_:
         rec["stop"] = "%s %s" % (s_.reason, s_.detail)
         u.stop(s_.reason, s_.detail)
         rec["G-STOP"], rec["G-LEDGER"] = False, False
@@ -2266,8 +2505,10 @@ def mode_status(paths=P):
     st = R.load_json(paths.state) or {}
     orders = order_states(paths.orders)
     status = collections.Counter(o.get("status") for o in orders.values())
-    keys = collections.Counter(key_state([o for o in orders.values() if o.get("key") == key])[0]
-                               for key in {o.get("key") for o in orders.values()})
+    by = collections.defaultdict(list)
+    for o in orders.values():
+        by[o.get("key")].append(o)
+    keys = collections.Counter(key_state(os_)[0] for os_ in by.values())
     out("STATUS started %s; b0 %s; ceiling %s; orders %s; keys %s; scans %s; reading %s; attestation read %s, %s, "
         "ends %s; hold %s; stop %s" % (R.utc(st["start_ts"]) if st.get("start_ts") else "never", st.get("b0"),
                                       st.get("ceil"), dict(status), dict(keys), st.get("scans"), st.get("reading"),
@@ -2352,7 +2593,9 @@ class KFake:
     refused, as Kalshi's order-errors page says; a resting order listed only after `olag` reads of the orders, and one
     cancelled still listed resting for as many, as TZ-58 read; a fill of ours moving the cash at once and listed
     after `lag` reads of the fills; a settlement credited at once and listed after `slag` reads, as map item 226
-    measured; and GET /api_keys refused or answered as `keys` says - unmeasured, both served."""
+    measured; and GET /api_keys refused or answered as `keys` says - unmeasured, both served. For TZ-77: the record of
+    an order in `norec` listed nowhere once it rests no more, as Kalshi did for more than ten minutes on 2026-12-19;
+    the account's reads in `down` answered 503; Kalshi's clock `skew` s from the host's."""
 
     def __init__(self, clock, K, pub, kid, cash=Fr(50), chat=777002, lag=1, olag=2, slag=2, keys="refused"):
         self.clock, self.K, self.pub, self.kid, self.chat = clock, K, pub, kid, chat
@@ -2366,10 +2609,11 @@ class KFake:
         self.reads = collections.Counter()
         self.log, self.on_poll, self.unnamed, self.boom = [], [], [], None
         self.updates, self.sent, self.uid, self.tg_down = [], [], 100, False
+        self.norec, self.down, self.skew = set(), set(), 0
 
     def reply(self, status, doc):
         data = b"" if doc is None else json.dumps(doc).encode("utf-8")
-        return status, {"date": email.utils.formatdate(self.clock(), usegmt=True)}, data, None, 3
+        return status, {"date": email.utils.formatdate(self.clock() + self.skew, usegmt=True)}, data, None, 3
 
     def err(self, status, code, details=""):
         return self.reply(status, {"error": {"code": code, "message": code.replace("_", " "), "details": details}})
@@ -2383,6 +2627,8 @@ class KFake:
     def shown(self, o):
         """An order as the orders' listing shows it at this read: absent before `olag` reads, a change seen late."""
         st = None
+        if o["order_id"] in self.norec and o["status"] != "resting":
+            return None
         for at, s in o["_hist"]:
             if at <= self.reads["orders"]:
                 st = s
@@ -2424,6 +2670,8 @@ class KFake:
             self.boom = None
             raise ValueError("a fault of the stand-in's, which no code of the unit's catches")
         self.expire()
+        if method == "GET" and p in self.down:
+            return self.err(503, "service_unavailable")
         doc = json.loads(body.decode("utf-8")) if body else {}
         if p.startswith("/portfolio/") and p != "/portfolio/subaccounts/balances" and "subaccount" not in q and \
                 "subaccount" not in doc:
@@ -2471,6 +2719,9 @@ class KFake:
             i = int(q.get("cursor") or 0)
             return self.reply(200, {"markets": make(i), "cursor": str(i + 1) if i + 1 < pages else ""})
         if method == "GET" and p == "/markets":
+            if "tickers" in q:           # the markets by name, settled ones among them (TZ-77)
+                return self.reply(200, {"cursor": "", "markets": [m for m in self.markets
+                                                                  if m["ticker"] in q["tickers"].split(",")]})
             start = int(q.get("cursor") or 0)
             page = self.markets[start:start + int(q.get("limit", 1000))]
             nxt = start + len(page)
@@ -2657,10 +2908,10 @@ def mode_selftest():
        "a frozen file at another hash refused")
     ok(fails(lambda: load_frozen(os.path.join(here, FROZEN["k2"][0]), FROZEN["k2"][1], ["ledger"], {})),
        "a frozen rule whose names its environment lacks refused")
-    ok(len(K2_NAMES) == 73 and (R.WINDOW_S, R.LATE_S, R.CLOSE_GUARD_S, R.LOOKAHEAD_S, R.SHARD, R.ATTEST_MARGIN_S,
+    ok(len(K2_NAMES) == 71 and (R.WINDOW_S, R.LATE_S, R.CLOSE_GUARD_S, R.LOOKAHEAD_S, R.SHARD, R.ATTEST_MARGIN_S,
                                 R.SETTLE_LAG_S, R.CENTICENT, R.TAKER) ==
        (86400, 21600, 60, 604800, 0, 3600, 3600, Fr(1, 10000), Fr(7, 100)) and
-       R.ATTESTED == ("Sports", "Elections", "Entertainment"), "K2's rules and constants, 73 names")
+       R.ATTESTED == ("Sports", "Elections", "Entertainment"), "K2's rules and constants, 71 names")
     # KM1's terms
     ok((LO, HI, SPREAD_MAX, SIZE, LIMIT, SUB, FEE_TYPES, PRE_LO) ==
        (Fr(4, 5), Fr(19, 20), Fr(1, 20), Fr(1, 10), Fr(50), 1, ("quadratic",), Fr(7, 10)), "the terms")
@@ -2721,6 +2972,8 @@ def mode_selftest():
         create_kind(503, {}), create_kind(400, {"code": "bad_request"})] ==
        ["placed", "crossed", "refused-market", "refused-series-day", "none", "none", "unknown", "unknown",
         "refused-market"], "what a create's answer makes of an order")
+    ok(create_kind(409, {"error": {"code": "order_in_progress"}}) == "unknown" and
+       create_kind(409, {"error": {"code": "x"}}) == "refused-market", "a create Kalshi holds already is looked up")
     ok(key_state([]) == ("free", None, None, Fr(0)) and
        key_state([{"status": "closed", "fill": "0", "ticker": "A"}]) == ("free", None, None, Fr(0)) and
        key_state([{"status": "live", "ticker": "A", "side": "yes"}])[0] == "occupied" and
@@ -2757,6 +3010,12 @@ def mode_selftest():
     ok(quiet(1797107738) == 1797094800 and quiet(1797183338) == 1797183338 and quiet(1796616000) == 1796616000 and
        quiet(1796615999) == 1796576400 and quiet(1796670000) == 1796662800 and quiet(1796669999) == 1796669999 and
        NIGHT_H == (23, 8) and EVENING_H == 21, "a reminder kept out of Batumi's night: at 21:00 in Batumi before it")
+    ok([asleep(t) for t in (1796615999, 1796616000, 1796669999, 1796670000)] == [True, False, False, True],
+       "his night: 23:00 to 08:00 in Batumi")
+    ok([dead({"status": s_, "fill": f_, "wend": 1000}, 1000 + d_) for s_, f_, d_ in (
+        ("closed", "0", 3600), ("closed", "0", 3601), ("refused", None, 3601), ("closed", "1/10", 10 ** 6),
+        ("lost", None, 86400), ("lost", None, 86401), ("gone", None, 10 ** 6))] ==
+       [False, True, True, False, False, True, False], "an order's memory: empty an hour, lost a day, filled or open kept")
     # the audit hook's policy
     tp = Paths(etc="/tmp/km1-selftest-etc", var="/tmp/km1-selftest-var")
     modes = ("serve", "host", "find-chat", "ready", "prove", "reprove", "clear-stop", "status", "unit", "selftest")
@@ -2781,7 +3040,9 @@ def mode_selftest():
        policy("serve", "open", ("/dev/sda", None, os.O_RDWR), tp) is not None, "the null device in every mode")
     ok(policy("serve", "subprocess.Popen", ("systemctl", ["systemctl"]), tp) is not None and
        policy("unit", "subprocess.Popen", ("systemctl", ["systemctl"]), tp) is None, "processes by mode")
-    # the flows, on a temporary tree and the stand-in, each under its own mode's policy
+    # the flows, on a temporary tree and the stand-in, each under its own mode's policy; TZ-58's pause between two
+    # requests, real seconds its own self-test keeps, left out of them
+    K.Kalshi._pace = lambda self, path: None
     root = "/tmp/km1-selftest-%d" % os.getpid()
     paths = Paths(etc=root + "/etc", var=root + "/var", svc=here, attest=root + "/attest/attest.json")
     HOOK_PATHS[0] = paths
@@ -2989,8 +3250,8 @@ def mode_selftest():
         clk.sleep(LEDGER_S)
         ok(serve(14) == 0 and stop_reason() is None, "serve runs")
         # the cash moved by hand and left: three reads apart with nothing moved - a hold, every bid of subaccount 1
-        # cancelled and none placed; the cash put back - the hold lifted, bids placed again; moved again and left -
-        # UNRECONCILED once the hold reaches HOLD_MAX_S (TZ-71)
+        # cancelled and none placed; the cash put back - the hold lifted, bids placed again (TZ-71); moved again and
+        # left past HOLD_MAX_S - the hold stands, told once more, and stops nothing (TZ-77)
         clk.sleep(SCAN_S)
         ok(serve(3) == 0 and resting_now(), "serve runs: %d bids resting" % len(resting_now()))
         fk.cash += 5
@@ -3005,9 +3266,12 @@ def mode_selftest():
            any(t.startswith("KM1 · пауза снята") for t, _s in fk.sent), "the cash put back: the hold lifted, bids "
                                                                          "placed again")
         fk.cash += 5
-        ok(serve(800) == 3 and stop_reason() == "UNRECONCILED", "a hold of HOLD_MAX_S stops it UNRECONCILED")
+        ok(serve(800) == 0 and stop_reason() is None and hold()["reason"] == "UNRECONCILED" and
+           len([t for t, _s in fk.sent if t.startswith("KM1 · пауза длится уже ")]) == 1 and not resting_now(),
+           "a hold past HOLD_MAX_S stands, told once more, and stops nothing")
         fk.cash -= 5
-        clear()
+        clk.sleep(SCAN_S)
+        ok(serve(40) == 0 and hold() is None, "the cash put back: the hold lifted")
         # a resting order of subaccount 1 not the unit's - FOREIGN; a fill of the unit's that took - TAKER
         fk.orders.append({"order_id": "f0f0f0f0-0000-4000-8000-000000000999", "client_order_id": "other",
                           "ticker": "S5-E5-M", "side": "bid", "status": "resting", "_y": Fr(1, 100), "_fill": Fr(0),
@@ -3332,12 +3596,280 @@ def mode_selftest():
                 n_kept = len(u4.orders)
                 ok(key_state(u4.by_key("D|2026-12-01")) == ("owned", "D-E-M", "yes", Fr(1, 10)) and
                    key_state(u4.by_key("D|2026-12-09"))[0] == "free", "the keys read as before")
-                clk.sleep(3600 + PENDING_MAX_S + 1)
+                clk.sleep(3600 + PRUNE_EMPTY_S + 1)
                 u4.prune()
         finally:
             HOOK_PATHS[0] = paths
         ok(n_kept == 2 and set(u4.orders) == {"km1-filled"} and u4.pruned == 30002 and
            "D|2026-12-09" not in u4.idx, "prune: the order whose window ended left memory, the filled one kept")
+        # a state that ends by itself holds KM1 and stops it never (TZ-77), in a world of its own: KM1 serving the
+        # stand-in, each turn of its loop a minute - every poll of the chat moves the clock on
+        p7 = Paths(etc=root + "/etc", var=root + "/var7", svc=here, attest=root + "/attest/attest.json")
+        fk7 = KFake(clk, K, K.ed_public(kseed), kid)
+        for i in range(1, 6):
+            fk7.series["N%d" % i] = {"ticker": "N%d" % i, "category": "Economics", "fee_type": "quadratic",
+                                     "fee_multiplier": 1}
+            fk7.markets.append(syn("N%d-E%d-M" % (i, i), clk(), "0.8600", "0.8800", end_in=86000 - 600 * i))
+            fk7.books["N%d-E%d-M" % (i, i)] = {"yes": {Fr(85, 100): Fr(40), Fr(86, 100): Fr(12)},
+                                              "no": {Fr(12, 100): Fr(8)}}
+
+        def serve7(minutes, acts=None):
+            """KM1 for `minutes` turns of a minute, `acts` by the turn before which each runs."""
+            fk7.on_poll = [lambda i=i: ((acts or {}).get(i, lambda: None)(), clk.sleep(LEDGER_S - TG_POLL_S))
+                           for i in range(minutes)]
+            with under("serve"):
+                return mode_serve(p7, fk7.kalshi, fk7.telegram, clock=clk, sleep=clk.sleep, max_loops=minutes)
+
+        def st7():
+            return R.load_json(p7.state) or {}
+
+        def orders7(i):
+            return [o for o in replay((R.read_text(p7.orders, "") or "").split("\n")).values()
+                    if o.get("ticker") == "N%d-E%d-M" % (i, i)]
+
+        def rest7():
+            return sorted(o["ticker"][1] for o in fk7.orders if o["status"] == "resting")
+
+        def said7(word):
+            return len([t for t, _s in fk7.sent if word in t])
+
+        def rec7():
+            return (R.stop_record(p7) or {}).get("reason")
+
+        was_room, room7 = R.disk_available, [10 ** 11]
+        R.disk_available = lambda path="/": room7[0]
+        HOOK_PATHS[0] = p7
+        try:
+            os.makedirs(p7.var, mode=0o700)
+            R.write_private(p7.state, (json.dumps(new_state(Fr(50), clk), sort_keys=True, indent=1) + "\n").encode())
+            ok(serve7(3) == 0 and rest7() == ["1", "2", "3", "4", "5"], "the holds' world: five bids resting")
+            # 2026-12-19: a bid filled whole, its fill and the cash listed, its order's record nowhere for 25 minutes
+            oid1 = [o["order_id"] for o in fk7.orders if o["ticker"] == "N1-E1-M"][0]
+            fk7.norec.add(oid1)
+            fk7.hit("N1-E1-M", Fr(1, 10))
+            ok(serve7(25) == 0 and rec7() is None and "hold" not in st7() and rest7() == ["2", "3", "4", "5"] and
+               [(o["status"], o.get("by"), o["fill"]) for o in orders7(1)] == [("closed", "fills", "1/10")],
+               "a whole fill whose order's record is not listed closes it by its fills: no stop, no hold: %s" % (
+                   [rec7(), st7().get("hold"), rest7(), orders7(1)],))
+            # a bid Kalshi cancelled itself, its record nowhere: it waits, its key takes no bid, the others stay; its
+            # record listed, it closes and the key is bid again
+            o2 = [o for o in fk7.orders if o["ticker"] == "N2-E2-M"][0]
+            fk7.norec.add(o2["order_id"])
+            o2["status"] = "canceled"
+            o2["_hist"].append((0, "canceled"))
+            ok(serve7(25) == 0 and rec7() is None and "hold" not in st7() and rest7() == ["3", "4", "5"] and
+               [(o["status"], "norec" in o) for o in orders7(2)] == [("gone", True)],
+               "an order gone with no record waits: no stop, no hold, no second bid on its key: %s" % (
+                   [rec7(), st7().get("hold"), rest7(), orders7(2)],))
+            fk7.norec.clear()
+            ok(serve7(8) == 0 and rest7() == ["2", "3", "4", "5"] and
+               sorted(o["status"] for o in orders7(2)) == ["closed", "live"], "its record listed: closed, its key bid "
+                                                                              "again")
+            # a position settled, won, its settlement listed 40 minutes late: the position gone, the cash ahead by it
+            fk7.settle("N1-E1-M", "yes")
+            fk7.settles[-1]["_seen"] = 10 ** 9
+            ok(serve7(40) == 0 and rec7() is None and "hold" not in st7() and rest7() == ["2", "3", "4", "5"],
+               "a settlement listed late: no stop, no hold: %s" % ([rec7(), st7().get("hold"), rest7()],))
+            # beside the row Kalshi owes, the cash apart by more than it could move: a hold all the same; back - lifted
+            fk7.cash += 5
+            ok(serve7(8) == 0 and st7()["hold"]["reason"] == "UNRECONCILED", "a deposit beside a late settlement holds it")
+            fk7.cash -= 5
+            fk7.settles[-1]["_seen"] = 0
+            ok(serve7(8) == 0 and "hold" not in st7() and rest7() == ["2", "3", "4", "5"], "both put right: lifted")
+            # a fill listed over an hour late, its order's record and its market's settlement before it: the same
+            fk7.hit("N5-E5-M", Fr(1, 10))
+            fk7.fills[-1]["_seen"] = 10 ** 9
+            ok(serve7(6) == 0 and rec7() is None and "hold" not in st7(), "a fill listed late: no stop, no hold")
+            fk7.settle("N5-E5-M", "no")
+            fk7.settles[-1]["_seen"] = 0
+            ok(serve7(75) == 0 and rec7() is None and "hold" not in st7() and rest7() == ["2", "3", "4"],
+               "a settlement listed before its fill waits for it: no stop, no hold: %s" % (
+                   [rec7(), st7().get("hold"), rest7()],))
+            late7 = fk7.fills[-1]
+            fk7.hit("N2-E2-M", Fr(1, 10))        # another market's fill, listed at once: the last one read, hours later
+            fk7.fills[-1].update(ts=int(clk()) + 5400, _seen=0)
+            ok(serve7(4) == 0 and rest7() == ["3", "4"] and len(st7()) and "hold" not in st7(), "another fill ingested")
+            late7["_seen"] = 0
+            ok(serve7(3) == 0 and rec7() is None and "hold" not in st7(), "the late fill listed: no stop, no hold")
+            with under("serve"):
+                K_, T_, k7, tg7 = open_venue(p7, fk7.kalshi, fk7.telegram)
+                u7 = Unit(p7, k7, tg7, T_, clock=clk, sleep=clk.sleep)
+                u7.st["fills_ts"], u7.lag = int(clk()) + 5400, {}
+                was7, fk7.fills[-1]["_seen"] = late7["_seen"], 0
+                late7["_seen"] = 10 ** 9
+                u7.load_venue()
+                u7.loaded = True
+                u7.ledger_cycle()
+                n1 = len(u7.fills)
+                late7["_seen"] = was7
+                u7.ledger_cycle()
+                x7, n2 = u7.tally(), len(u7.fills)
+            ok((n1, n2, sorted(u7.lag)) == (2, 3, []) and
+               (x7["n"], x7["won"], x7["open_n"], x7["result"]) == (2, 1, 1, Fr(14, 1000) - Fr(86, 1000)),
+               "a fill listed long after others is read back to, and both settled, to the cent: %s" % (
+                   [n1, n2, u7.lag, x7],))
+            # «Сделки»: the trades by name and by result, newest first; a name not read - its ticker; nothing changed
+            fk7.markets[0].update(title="Smith: 110+  **yards**", yes_sub_title="Smith: 110+")
+            fk7.markets[4].update(title="Highest temperature in NYC", yes_sub_title="58 to 59 " + "x" * 60)
+            n7, lines7 = len(fk7.orders), u7.trades_text().split("\n")
+            t7 = {s_["ticker"][1]: R.iso_epoch(s_["settled_time"])
+                  for s_ in fk7.settles}
+
+            def at7(t_):
+                return time.strftime("%d.%m %H:%M", time.gmtime(t_)) + time.strftime(" (%H:%M)", time.gmtime(t_ + 14400))
+
+            ok(lines7 == ["KM1 · сделки, по 0,10 контракта · время UTC, в скобках Батуми",
+                          "За 24 часа рассчитано 2: выиграли 1, проиграли 1, итог -0,07 $", "",
+                          "Рассчитано — последние 2 из 2:",
+                          "%s Highest temperature in NYC · 58 to 59 %s [E5] — «да» по 0,86 $ → проиграла -0,0860 $" % (
+                              at7(t7["5"]), "x" * 42),
+                          "%s Smith: 110+ yards [E1] — «да» по 0,86 $ → выиграла +0,0140 $" % at7(t7["1"]), "",
+                          "Куплено, ждёт расчёта — последние 1 из 1:",
+                          "%s N2-E2-M — «да» по 0,86 $" % at7(R.iso_epoch(fk7.fills[-1]["created_time"]))] and len(fk7.orders) == n7,
+               "«Сделки»: the trades by name, newest first, and the last day's sum: %s" % lines7)
+            with under("serve"):
+                was7, u7.k = u7.k, types.SimpleNamespace(call=lambda *a_, **k_: types.SimpleNamespace(status=503,
+                                                                                                     doc=None))
+                last7 = u7.trades_text().split("\n")[-1]
+                u7.k = was7
+            ok(last7 == lines7[-1] and [tg_command(x_) for x_ in ("Сделки", " /Trades ", "Стоп", "/start x", "a")] ==
+               ["trades", "trades", "stop", "start", "other"], "the names unread: the tickers; the commands")
+            c7 = [o["coid"] for o in u7.orders.values() if o["ticker"] == "N2-E2-M" and o["status"] == "closed"][-1]
+            with under("serve"):
+                u7.note(c7, fill="0", by=None)
+                u7.whole()
+                u7.confirm(u7.positions)
+            ok((u7.orders[c7]["fill"], u7.orders[c7]["by"], u7.mismatch) == ("1/10", "fills", {}),
+               "a closed order whose fills are more than its record said: its fills")
+            with under("serve"):
+                for t_, text in ((1796669999, "day"), (1796670000, "night")):
+                    u7.clock = lambda t_=t_: t_
+                    u7.report(text)
+            ok(fk7.sent[-2:] == [("day", False), ("night", True)], "no message sounds in his night: %s" % fk7.sent[-2:])
+            # a position no order of the unit's explains, ten minutes and more: a hold; gone - lifted, bids again
+            fk7.positions["ALIEN-E-M"] = Fr(1)
+            ok(serve7(14) == 0 and rec7() is None and st7()["hold"]["reason"] == "UNCONFIRMED" and rest7() == [] and
+               "position ALIEN-E-M" in st7()["hold"]["detail"], "records apart with no lag to explain them: a hold")
+            del fk7.positions["ALIEN-E-M"]
+            ok(serve7(8) == 0 and "hold" not in st7() and rest7() == ["3", "4"], "agreeing again: lifted, "
+                                                                                           "its bids placed again")
+            # the key refused ten minutes in its run: a hold, «Статус» answered in it; taken again, everything agreeing -
+            # lifted, the bids Kalshi never cancelled kept with their places
+            n7, kid7 = said7("Сверка с балансом: пауза с "), fk7.kid
+            ids7 = [o["order_id"] for o in fk7.orders if o["status"] == "resting"]
+            ok(serve7(26, {2: lambda: setattr(fk7, "kid", "another"), 8: lambda: fk7.push("Статус"),
+                           12: lambda: setattr(fk7, "kid", kid7)}) == 0 and rec7() is None and "hold" not in st7() and
+               said7("KM1 · пауза: Kalshi не принимает ключ бота. Снять заявки пока не удалось, бот повторит") == 1 and
+               said7("Сверка с балансом: пауза с ") == n7 + 1 and rest7() == ["3", "4"],
+               "the key refused: a hold, its chat answered, and on again: %s" % ([rec7(), st7().get("hold"), rest7()],))
+            ok([o["order_id"] for o in fk7.orders if o["status"] == "resting"] == ids7, "its bids kept their places")
+            # refused again, the cash moved meanwhile: taken again, the hold stands and the bids left on the book are
+            # cancelled; the cash put back - lifted, its bids placed again
+            ok(serve7(16, {2: lambda: setattr(fk7, "kid", "another"), 8: lambda: setattr(fk7, "cash", fk7.cash + 5),
+                           10: lambda: setattr(fk7, "kid", kid7)}) == 0 and rec7() is None and
+               st7()["hold"]["reason"] == "AUTH" and rest7() == [], "a hold that stands cancels the bids left to it")
+            fk7.cash -= 5
+            ok(serve7(8) == 0 and "hold" not in st7() and rest7() == ["3", "4"], "lifted, its bids placed again")
+            # Kalshi's clock thirty seconds from the host's, ten minutes: the same
+            ok(serve7(26, {2: lambda: setattr(fk7, "skew", 30), 5: lambda: fk7.push("Сделки"),
+                           12: lambda: setattr(fk7, "skew", 0)}) == 0 and said7("KM1 · сделки, по 0,10") == 1 and
+               rec7() is None and "hold" not in st7() and said7("KM1 · пауза: часы сервера") == 1 and
+               rest7() == ["3", "4"], "the clock off: a hold, and on again")
+            # the account unread a quarter of an hour: the same
+            ok(serve7(30, {2: lambda: fk7.down.add("/portfolio/fills"), 17: fk7.down.clear}) == 0 and rec7() is None and
+               "hold" not in st7() and said7("KM1 · пауза: Kalshi не отвечает на чтение счёта") == 1 and
+               rest7() == ["3", "4"], "the account unread: a hold, and on again")
+            # the room on `/` under the floor: a hold; over it by less than ROOM_OVER - the hold stands; by more - lifted;
+            # within ROOM_WARN of it - the Boss told, once a day
+            room7[0] = DISK_FLOOR - 1
+            ok(serve7(3) == 0 and st7()["hold"]["reason"] == "DISK" and rest7() == [], "no room on `/`: a hold")
+            room7[0] = DISK_FLOOR + ROOM_OVER - 1
+            ok(serve7(3) == 0 and st7()["hold"]["reason"] == "DISK", "room by less than ROOM_OVER: the hold stands")
+            room7[0] = DISK_FLOOR + ROOM_OVER
+            ok(serve7(8) == 0 and serve7(2) == 0 and "hold" not in st7() and rest7() == ["3", "4"] and
+               said7("осталось") >= 1 and said7("осталось") == len({st7()["room_day"], (clk() - 13 * 60) // 86400}),
+               "room again: lifted; the Boss told of it once a day: %d" % said7("осталось"))
+            room7[0] = 10 ** 11
+            # a start while Kalshi does not serve the account: it waits in a hold, the Boss's commands read, and starts;
+            # «Стоп» and systemd's stop end the wait
+            fk7.down.add("/portfolio/fills")
+            ok(serve7(12, {4: lambda: fk7.push("Статус"), 6: fk7.down.clear}) == 0 and "hold" not in st7() and
+               said7("счёт ещё не прочитан") == 1 and rest7() == ["3", "4"], "a start with the account unread "
+                                                                                     "waits, and goes on")
+            fk7.down.add("/portfolio/fills")
+            ok(serve7(12, {3: lambda: fk7.push("Стоп")}) == 3 and rec7() == "Стоп", "«Стоп» ends the wait at a start")
+            fk7.push("x")
+            with under("clear-stop"):
+                clear_stop(p7, fk7.telegram)
+            rc7 = serve7(12, {3: lambda: TERM.__setitem__(0, True)})
+            TERM[0] = False
+            ok(rc7 == 0 and rec7() is None, "systemd's stop ends it too, with no stop record")
+            fk7.down.clear()
+            ok(serve7(8) == 0 and "hold" not in st7() and rest7() == ["3", "4"], "started again")
+            # «Стоп» in a hold; an order whose answer was lost in one: looked up, lost, and the cash reconciled again
+            fk7.cash += 5
+            ok(serve7(12, {8: lambda: fk7.push("Стоп")}) == 3 and rec7() == "Стоп" and rest7() == [], "«Стоп» in a hold")
+            fk7.cash -= 5
+            fk7.push("x")
+            with under("clear-stop"):
+                clear_stop(p7, fk7.telegram)
+            with under("serve"):
+                K_, T_, k7, tg7 = open_venue(p7, fk7.kalshi, fk7.telegram)
+                u7 = Unit(p7, k7, tg7, T_, clock=clk, sleep=clk.sleep)
+                u7.load_venue()
+                o3 = dict(orders7(3)[0], coid="km1-noanswer", key="N9|x", status="sent", t=clk() - 5000)
+                u7.note(o3.pop("coid"), **{k_: v_ for k_, v_ in o3.items() if k_ not in ("oid", "fill", "seen_fill")})
+                u7.ledger_cycle()
+                u7.note("km1-own", **dict({k_: v_ for k_, v_ in o3.items() if k_ not in ("fill", "seen_fill")},
+                                          oid="nowhere", key="N8|x", status="gone", gone_t=clk(), t=clk()))
+                own7 = [final_reads(u7, {"t": t_}, 2) for t_ in (clk() - 1, clk() + 10)]
+                u7.note("km1-own", status="closed", fill="0")
+                dig7 = [u7.hold("READ"), u7.digest_text(slot_of(clk()))][1]
+            ok(u7.orders["km1-noanswer"]["status"] == "lost" and u7.reconcile() is True and
+               "Пауза с " in dig7 and "Kalshi не отвечает на чтение счёта" in dig7, "an order whose answer was lost "
+               "looked up and lost; a hold named in the digest")
+            ok(own7 == [False, True], "a proof waits for the record of its own orders, not of those before it")
+            ok(all(s_ is True for t_, s_ in fk7.sent if t_.startswith("KM1 · пауза")), "a hold told without a sound")
+            # a reprove over a tree that holds an order whose answer was lost, another gone with no record, and beside
+            # a settlement listed late: none of them its own, it passes; an order of its own with no record - it fails
+            ok(serve7(8) == 0 and "hold" not in st7() and rest7() == ["3", "4"], "bids resting again")
+            o4 = [o for o in fk7.orders if o["ticker"] == "N4-E4-M"][-1]
+            fk7.norec.add(o4["order_id"])
+            o4["status"] = "canceled"
+            o4["_hist"].append((0, "canceled"))
+            ok(serve7(2) == 0 and "hold" not in st7(), "an order gone with no record")
+            for i in range(6, 12):
+                fk7.series["N%d" % i] = dict(fk7.series["N1"], ticker="N%d" % i)
+                fk7.markets.append(syn("N%d-E%d-M" % (i, i), clk(), "0.8600", "0.8800", end_in=40000 + 600 * i))
+                fk7.books["N%d-E%d-M" % (i, i)] = {"yes": {Fr(86, 100): Fr(12)}, "no": {Fr(12, 100): Fr(8)}}
+            fk7.settle("N2-E2-M", "yes")
+            fk7.settles[-1]["_seen"] = 10 ** 9
+            R.write_private(p7.var + "/prove-1.json", json.dumps({"code_sha256": "0", "pass": True}).encode())
+            R.write_atomic(p7.state, json.dumps(dict(st7(), hold={"t": clk() - 60, "reason": "READ"})).encode())
+            with under("reprove"):
+                rc7 = mode_reprove(p7, fk7.kalshi, fk7.telegram, clock=clk, sleep=clk.sleep)
+            states = sorted(o["status"] for c_, o in replay((R.read_text(p7.orders) or "").split("\n")).items()
+                            if c_ == "km1-noanswer" or o.get("oid") == o4["order_id"])
+            ok(rc7 == 0 and rec7() == "reprove" and states == ["gone", "lost"], "a reprove beside Kalshi's lag, an order "
+               "lost and one with no record: %s" % ([rc7, rec7(), states],))
+            fk7.push("x")
+            with under("clear-stop"):
+                clear_stop(p7, fk7.telegram)
+            os.rename(p7.var + "/prove-2.json", p7.var + "/prove-2.was")
+            was_shown, old7, n0 = fk7.shown, {o["order_id"] for o in fk7.orders}, len(fk7.log)
+            fk7.shown = lambda o: None if o["status"] == "canceled" and o["order_id"] not in old7 and any(
+                m_ == "DELETE" and p_ == "/portfolio/events/orders" for m_, p_, _q in fk7.log[n0:]) else was_shown(o)
+            with under("reprove"):
+                rc7 = mode_reprove(p7, fk7.kalshi, fk7.telegram, clock=clk, sleep=clk.sleep)
+            del fk7.shown
+            ok(rc7 == 4 and rec7() == "reprove" and {g_: R.load_json(p7.var + "/prove-2.json")[g_] for g_ in (
+                "G-POST", "G-REST", "G-CROSS", "G-CANCEL", "G-STOP", "G-LEDGER")} == {
+                    "G-POST": True, "G-REST": True, "G-CROSS": True, "G-CANCEL": True, "G-STOP": True, "G-LEDGER": False},
+               "an order of its own with no record: the reprove fails: %s" % rc7)
+        finally:
+            TERM[0] = False
+            R.disk_available = was_room
+            HOOK_PATHS[0] = paths
         # the Boss's messages (TZ-72), in a world of their own: KM1 serving the stand-in from a state of its own - three
         # bids, two filled at 0.86; «Статус» with both open; one settled won, then a results digest; the other settled
         # lost, then a digest counting from the last; a start after slots passed while it was down; the digest and
