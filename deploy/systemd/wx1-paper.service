@@ -1,0 +1,30 @@
+# btc-5m-twap: WX1, the paper run of the weather rule on Polymarket's lowest-temperature markets (TZ-80, CANON PART II,
+# the information route). Installed byte for byte as /etc/systemd/system/wx1-paper.service on the capture host. It holds
+# no key and sends no order; its stop is systemctl disable --now.
+[Unit]
+Description=WX1 - the paper run of the weather rule, public reads alone
+Wants=network-online.target
+After=network-online.target time-sync.target
+StartLimitIntervalSec=3600
+StartLimitBurst=20
+
+[Service]
+Type=simple
+WorkingDirectory=/root/wx1-paper-svc
+ExecStart=/root/tz04a-env/venv/bin/python -B -u /root/wx1-paper-svc/wx1-paper.py serve
+Environment=LC_ALL=C.UTF-8 TZ=UTC PYTHONIOENCODING=utf-8 MALLOC_ARENA_MAX=1 MALLOC_TRIM_THRESHOLD_=131072 MALLOC_MMAP_THRESHOLD_=65536
+Restart=always
+RestartSec=30
+RestartPreventExitStatus=2
+Nice=10
+TimeoutStopSec=60
+MemoryMax=96M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wx1-paper
+StandardOutput=append:/var/lib/wx1-paper/service.log
+StandardError=append:/var/lib/wx1-paper/service.log
+
+[Install]
+WantedBy=multi-user.target
