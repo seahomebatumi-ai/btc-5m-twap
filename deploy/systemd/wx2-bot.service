@@ -1,0 +1,33 @@
+# btc-5m-twap: WX2's unit, buying Polymarket's lowest-temperature markets where they stand ten cents or more under the
+# odds of the stations' own reports, ten shares a purchase, from the bot's Deposit Wallet, on the Kalshi host in
+# Stockholm (TZ-82, CANON PART II). Installed byte for byte as /etc/systemd/system/wx2-bot.service on that host alone.
+# Its stop is systemctl disable --now: its orders are fill-and-kill, so none rests, and what it bought is held to
+# settlement; the Boss's is «Стоп» in its Telegram chat; the last, the session key's revocation by his signature.
+# MemoryLow is what system.slice's 200M leaves beside KM1's 100M and GF1's 64M (map section 7 item 233).
+[Unit]
+Description=WX2 - Polymarket's lowest temperatures by the stations' own reports, from the Kalshi host
+Wants=network-online.target
+After=network-online.target time-sync.target
+StartLimitIntervalSec=3600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/root/wx2-bot-svc
+ExecStart=/root/wx2-env/bin/python -B -u /root/wx2-bot-svc/wx2-bot.py serve
+Environment=LC_ALL=C.UTF-8 TZ=UTC PYTHONIOENCODING=utf-8
+Restart=on-failure
+RestartSec=60
+RestartPreventExitStatus=2 3
+TimeoutStopSec=90
+MemoryMax=224M
+MemoryLow=36M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wx2-bot
+StandardOutput=append:/var/lib/wx2-bot/service.log
+StandardError=append:/var/lib/wx2-bot/service.log
+
+[Install]
+WantedBy=multi-user.target
