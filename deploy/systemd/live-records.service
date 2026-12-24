@@ -1,0 +1,23 @@
+# btc-5m-twap: the live units' records of each day, from the Kalshi host and from WX1's recorder here, to the month's
+# Release (TZ-84). Started by live-records.timer alone; installed byte for byte as /etc/systemd/system/live-records.service.
+# It holds no key of a venue and asks no venue; it writes under /var/lib/live-records alone.
+[Unit]
+Description=btc-5m-twap live units' records, each day's to a Release
+Wants=network-online.target
+After=network-online.target time-sync.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/var/lib/live-records
+ExecStart=/root/tz04a-env/venv/bin/python -B -u /root/live-records-svc/tz84-live-records.py run
+Environment=HOME=/root LC_ALL=C.UTF-8 TZ=UTC PYTHONIOENCODING=utf-8 MALLOC_ARENA_MAX=1
+Restart=no
+TimeoutStartSec=7200
+Nice=19
+MemoryMax=128M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/live-records
+StandardOutput=append:/var/lib/live-records/service.log
+StandardError=append:/var/lib/live-records/service.log

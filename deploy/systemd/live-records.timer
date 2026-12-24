@@ -1,0 +1,14 @@
+# btc-5m-twap: the live units' records, at 00:41:20 UTC and every six hours after it - a run that finds the day published
+# asks nothing - and ninety seconds after the timer starts (TZ-84). Installed byte for byte as
+# /etc/systemd/system/live-records.timer; its stop is systemctl disable --now.
+[Unit]
+Description=btc-5m-twap live units' records, every six hours
+
+[Timer]
+OnActiveSec=90
+OnCalendar=*-*-* 00/6:41:20 UTC
+AccuracySec=1s
+Unit=live-records.service
+
+[Install]
+WantedBy=timers.target
