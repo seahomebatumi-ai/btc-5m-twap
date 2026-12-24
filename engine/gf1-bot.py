@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """GF1's unit - following the informed orders in Kalshi's fifty state gas markets, one contract a fill, held to
-settlement, from the Boss's main account, on the Kalshi host in Stockholm (GF0, TZ-78; TZ-79).
+settlement, from the Boss's main account, on the Kalshi host in Stockholm (GF0, TZ-78; TZ-79). Its second version,
+TZ-86's: every read goes to Kalshi's read host and every order to its trading host, as Kalshi asks since 2026-12-24;
+nothing of the rule, of its money, of its reading or of its messages is changed.
 
 The rule is GF0's and TZ-78's own code decides every purchase: a taker order of at least ten contracts at an average
 price p in [0.03, 0.97] is a signal; from the first whole minute 120 s after it to 1,800 s after it - or the side's
@@ -22,11 +24,16 @@ book it reads at each whole minute, sends what `follow` answers for that minute 
                    on its reading NO EARN and on a fill that is not what its order asked. What it bought is held to
                    settlement whatever stops it.
     host           KH: this host's identity - the Kalshi host and no other; exit 1 BLOCKED on FAIL
-    ready          G-READY: the account, the fifty series, the open markets and the bot read; exit 4 on FAIL
+    ready          G-READY: the account, the fifty series, the open markets and the bot read, by both of Kalshi's hosts'
+                   client; it writes nothing and may be read beside the unit that serves; exit 4 on FAIL
     prove          G-PROVE: the unit's own request path before it starts: every open gas market's trades read whole;
                    its books; PROVE_SIZE contract bought at an ask and its fill, price and fee confirmed; an order that
                    meets nothing left nowhere; the Boss's «Стоп», the stop record written. Its record is prove-N.json;
                    exit 4 on FAIL
+    reprove        G-REPROVE: this code proved over the state of a unit that has served, before it serves it: every kind
+                   of read the unit makes, by Kalshi's read host, its own last purchase found there; PROVE_SIZE contract
+                   bought and an order that meets nothing, by its trading host; the unit's state left as it was. Its
+                   record is prove-N.json; exit 4 on FAIL
     clear-stop     the stop record moved into the stop history, the chat's pending commands consumed: the one way the
                    unit starts again after a stop
     status         the unit's own records, counts and instants alone
@@ -45,7 +52,8 @@ Ed25519 and client, TZ-56a's instants, K2's and KM1's rules are taken by name fr
 each by its SHA-256, and nothing else of any of them runs (load_frozen). IPv4 alone. No mode prints the private key, the
 bot's token, an address, the chat's id, or more of the Key ID or an order's id than its first eight characters.
 
-Written for CryptoTZ/TZ-79-gf1-unit.md. The TZ is the specification.
+Written for CryptoTZ/TZ-79-gf1-unit.md, its second version for CryptoTZ/TZ-86-gf1-read-host.md. The TZ is the
+specification.
 """
 
 import ast
@@ -57,6 +65,7 @@ import collections
 import datetime
 import decimal
 import email.utils
+import gc
 import hashlib
 import http.client
 import itertools
@@ -134,7 +143,10 @@ P = Paths()
 # ---- the venues -----------------------------------------------------------------------------------------------------
 
 UA = "btc-5m-twap-gf1"
-K_HOST = "external-api.kalshi.com"       # Kalshi's recommended production host (TZ-58 section 1.6)
+K_HOST = "external-api.kalshi.com"       # Kalshi's trading host: every POST and every DELETE
+K_READ = "external-api-read.kalshi.com"  # its read host: every GET, the account's own reads among them. Kalshi opened
+#                                          it on 2026-12-24 and ends reads by the trading host "in the coming weeks" (its
+#                                          changelog and its page of API environments, read that day)
 K_PREFIX = "/trade-api/v2"
 TG_HOST = "api.telegram.org"
 TIMEOUT_S = 15
@@ -147,6 +159,11 @@ SIZE = Fr(1)                             # contracts a fill
 PROVE_SIZE = Fr(1, 100)                  # contracts the prove buys once: Kalshi's smallest
 LOSS_LIMIT = Fr(20)                      # USD: the settled loss that stops it
 READY_CASH = Fr(35)                      # USD at a first start: GF0's heaviest day laid out 34.03, fees included
+REPROVE_CASH = Fr(1, 10)                 # USD at a reprove, whose two orders take under two cents: a unit that serves
+#                                          may hold all but its last cents in purchases not settled yet
+FRESH_S, DIAL_S = 20, 2                  # a connection to Kalshi serves again this long after its last use: a load
+#                                          balancer closes an idle one, Amazon's after sixty seconds where nothing else is
+#                                          set; and the wait each step of its opening may take, GUARD_S before a minute
 SUB, SHARD = 0, 0                        # the main account and the shard its cash and these markets are on
 FEE_TYPE = "quadratic"                   # a series on another fee type is not traded
 LOOKS = {7: "5.7089638957809215082", 14: "4.1013404820893139696", 21: "3.7538822509973952966",
@@ -182,10 +199,11 @@ MODE = [None]
 REFUSED = []
 RESOLVED = set()
 COUNTS = {"lookups": 0, "requests": 0}
-NET = {"serve": (K_HOST, TG_HOST), "ready": (K_HOST, TG_HOST), "prove": (K_HOST, TG_HOST), "clear-stop": (TG_HOST,)}
+NET = {"serve": (K_HOST, K_READ, TG_HOST), "ready": (K_HOST, K_READ, TG_HOST), "prove": (K_HOST, K_READ, TG_HOST),
+       "reprove": (K_HOST, K_READ, TG_HOST), "clear-stop": (TG_HOST,)}
 EXECS = {"unit": ("systemctl",), "live": ("systemctl",)}
-SIGNING = ("serve", "ready", "prove")
-WRITERS = ("serve", "prove", "clear-stop")
+SIGNING = ("serve", "ready", "prove", "reprove")
+WRITERS = ("serve", "prove", "reprove", "clear-stop")
 
 
 class GuardError(RuntimeError):
@@ -1020,7 +1038,9 @@ class Unit:
             self.last_m = m
             self.minute(m)
         elif now >= end:
-            self.sleep(max(m + 60 - now, 0.01))
+            if self.watched(m + 60):     # that minute may buy: its books and its order find their connections open
+                self.k.transport.warm()
+            self.sleep(max(m + 60 - self.clock(), 0.01))
         elif now >= self.due["feed"]:
             self.feed()
         elif self.todo:
@@ -1112,16 +1132,70 @@ def mode_host():
     return 0
 
 
+class Line(R.Link):
+    """K2's kept connection to one host, never used once that host may have closed it. A load balancer closes an idle
+    connection, and a request sent on a closed one has no answer: for an order, its side taken, its money held and
+    nothing bought. So a connection serves again within FRESH_S of its last use alone and is opened anew after; `warm`
+    opens it before the request that needs it, so that none waits for a handshake."""
+    clock = staticmethod(time.monotonic)
+
+    def __init__(self, host):
+        super().__init__(host)
+        self.used = None
+
+    def fresh(self):
+        return self.conn is not None and self.used is not None and self.clock() - self.used < FRESH_S
+
+    def warm(self):
+        """Whether an open connection stands; where it does not open, the next request opens its own."""
+        if self.fresh():
+            return True
+        self.close()
+        conn = R.Conn4(self.host, 443, timeout=DIAL_S, context=self.ctx)
+        try:
+            conn.connect()
+        except (OSError, http.client.HTTPException):
+            return False
+        self.conn, self.used = conn, self.clock()
+        return True
+
+    def __call__(self, method, host, path_qs, headers, body=None, timeout=None):
+        if not self.fresh():
+            self.close()
+        try:
+            return super().__call__(method, host, path_qs, headers, body, timeout)
+        finally:
+            self.used = self.clock()
+
+
+class Hosts:
+    """Kalshi's two production hosts as the one transport its client takes: a GET goes to the read host, everything
+    else to the trading host, each over a connection of its own. A signature names no host, so nothing signed changes;
+    a read the read host refuses or drops is never asked of the trading host, as Kalshi's page asks."""
+
+    def __init__(self):
+        self.read, self.trade = Line(K_READ), Line(K_HOST)
+
+    def warm(self):
+        """Both hosts' connections open, just before a whole minute that may buy: its books, then its order."""
+        return self.read.warm() and self.trade.warm()
+
+    def __call__(self, method, host, path_qs, headers, body=None, timeout=None):
+        line = self.read if method == "GET" else self.trade
+        return line(method, line.host, path_qs, headers, body, timeout)
+
+
 def open_venue(paths, transport=None, tg_transport=None, clock=time.time, sleep=time.sleep):
     """Kalshi's client and Telegram's; over a stand-in the client's pace too is on its clock, never on the host's."""
     kid, seed = R.load_key(paths)
-    k = K.Kalshi(transport or R.Link(K_HOST), kid, seed, clock=clock, sleep=sleep, mono=clock if transport else
+    k = K.Kalshi(transport or Hosts(), kid, seed, clock=clock, sleep=sleep, mono=clock if transport else
                  time.monotonic)
     return k, R.Tg(tg_transport or R.Link(TG_HOST), R.read_token(paths), R.read_chat(paths))
 
 
-def ready_flow(u):
-    """G-READY's reads and checks over a unit's own reads: (checks, facts)."""
+def ready_flow(u, least=READY_CASH):
+    """G-READY's reads and checks over a unit's own reads: (checks, facts). `least` is the cash a start needs; a unit that
+    has served holds most of its own in purchases not settled, and its reprove asks for REPROVE_CASH alone."""
     f, k = {}, u.k
     st = k.call("GET", "/exchange/status")
     f["trading"] = st.status == 200 and isinstance(st.doc, dict) and st.doc.get("trading_active") is True
@@ -1140,8 +1214,8 @@ def ready_flow(u):
     return {"R1 the exchange trading": f["trading"],
             "R2 this key listed, read and write::trade": bool(f["scopes"]) and "read" in f["scopes"] and bool(
                 {"write", "write::trade"} & set(f["scopes"])),
-            "R3 the main account's cash on shard 0 at least %s USD" % R.usd(READY_CASH, 0): f["cash"] is not None and
-            f["cash"] >= READY_CASH,
+            "R3 the main account's cash on shard 0 at least %s USD" % R.usd(least, 0 if least >= 1 else 1):
+                f["cash"] is not None and f["cash"] >= least,
             "R4 none of the unit's own orders resting": f["own_resting"] == 0,
             "R5 the fifty series at the fee type %s" % FEE_TYPE: f["series"] == len(G.SERIES),
             "R6 at least %d gas markets open" % (G.MARKETS_A_DAY * 4 // 5): f["active"] >= G.MARKETS_A_DAY * 4 // 5,
@@ -1159,7 +1233,8 @@ def mode_ready(paths=P, transport=None, tg_transport=None, clock=time.time, slee
 
     u = Dry(paths, k, tg, clock=clock, sleep=sleep, dry=True)
     u.j = types.SimpleNamespace(write=lambda *a, **kw: None)
-    checks, f = ready_flow(u)
+    served = bool((R.load_json(paths.state) or {}).get("served"))     # read beside the unit that serves, before it stops
+    checks, f = ready_flow(u, REPROVE_CASH if served else READY_CASH)
     out("ACCOUNT %s" % {x: str(v) if isinstance(v, Fr) else v for x, v in f.items()})
     return 0 if R.print_checks("G-READY", checks) else 4
 
@@ -1172,13 +1247,15 @@ def prove_order(u, rec):
                   Fr(1, 20) and f["ya"] <= Fr(19, 20)), key=lambda t: (abs(u.frame[t]["ya"] - Fr(1, 2)), t))[:BOOK_BATCH]
     bk = u.books(act)
     rec["books"], rec["G-BOOKS"] = [len(act), len(bk)], bool(act) and len(bk) == len(act)
-    pick = None
+    pick, trade = None, u.k.transport.trade
+    held = trade.conn if u.k.transport.warm() else None        # as the loop opens it before a minute that may buy
+    u.sleep(GUARD_S)
     for t in act[:PROVE_TRIES]:
         yb, ya = quote_of(bk[t]) if t in bk else (Fr(0), Fr(1))
         if ya < 1 and u.buy(t, "yes", int(u.clock() // 60) * 60, ya, 0, ya, bk[t], PROVE_SIZE, "prove") == "filled":
             pick = t
             break
-    o = u.bought("prove")[-1] if pick else None
+    o, rec["warm"] = u.bought("prove")[-1] if pick else None, held is not None and trade.conn is held
     for _n in range(READS):
         if o is None or o.get("confirmed"):
             break
@@ -1189,8 +1266,21 @@ def prove_order(u, rec):
         rec["buy"] = {x: o.get(x) for x in ("ticker", "side", "price", "fill", "cost", "fee", "at_ask", "ms")}
         rec["G-BUY"], rec["G-FEE"] = R.fx(o["fill"]) == PROVE_SIZE, Fr(0) <= R.fx(o["fee"]) <= most
     if pick:
+        u.k.transport.warm()
         what = u.buy(pick, "yes", int(u.clock() // 60) * 60, Fr(1, 100), 0, Fr(1, 100), bk[pick], SIZE, "none")
         rec["none"], rec["G-NONE"] = what, what == "none" and u.own_resting() == 0
+
+
+def feed_all(u, rec):
+    """G-FEED: every open gas market's trades read whole, until none but three at most are behind Kalshi's volume."""
+    for _n in range(3):                  # a trade made while the tapes are read puts one behind: read again
+        u.drain(u.clock() + 300)
+        u.feed()
+    behind = [t for t, x in u.frame.items() if x["status"] == "active" and x["volume"] >
+              u.tape.get(t, {"n": Fr(0)})["n"]]
+    rec["feed"] = {"tapes": len(u.tape), "orders": sum(len(x["orders"]) for x in u.tape.values()), "signals": sum(
+        len(x["signals"]) for x in u.tape.values()), "behind": len(behind)}
+    return bool(u.tape) and len(behind) <= 3
 
 
 GATES = ("G-FEED", "G-BOOKS", "G-BUY", "G-FEE", "G-NONE", "G-STOP")
@@ -1215,14 +1305,7 @@ def prove_flow(paths, k, tg, clock=time.time, sleep=time.sleep, drill_wait=DRILL
     tg.send("GF1 · проверка связи: новый бот пишет в этот чат вместо K2. Идёт проверка, около пяти минут.")
     u.save()
     try:
-        for _n in range(3):              # a trade made while the tapes are read puts one behind: read again
-            u.drain(clock() + 300)
-            u.feed()
-        behind = [t for t, x in u.frame.items() if x["status"] == "active" and x["volume"] >
-                  u.tape.get(t, {"n": Fr(0)})["n"]]
-        rec["feed"] = {"tapes": len(u.tape), "orders": sum(len(x["orders"]) for x in u.tape.values()), "signals": sum(
-            len(x["signals"]) for x in u.tape.values()), "behind": len(behind)}
-        rec["G-FEED"] = bool(u.tape) and len(behind) <= 3
+        rec["G-FEED"] = feed_all(u, rec)
         prove_order(u, rec)
         if all(rec.get(g) for g in GATES[:-1]):
             ask = ("GF1 · проверка кнопки: нажмите «Стоп» здесь в течение 30 минут. Бот запишет остановку, и его запустят "
@@ -1265,6 +1348,83 @@ def mode_prove(paths=P, transport=None, tg_transport=None, clock=time.time, slee
     out("PROVE record prove-%d.json: feed %s; books %s; bought %s; a bid nothing meets: %s; drill %s s; stop %s" % (
         n, rec.get("feed"), rec.get("books"), rec.get("buy"), rec.get("none"), rec.get("drill_s"), rec.get("stop")))
     out("G-PROVE %s" % ("PASS" if rec["pass"] else "FAIL"))
+    return 0 if rec["pass"] else 4
+
+
+REPROVE = ("G-STATE", "G-FEED", "G-OWN", "G-BOOKS", "G-BUY", "G-FEE", "G-NONE", "G-KEPT")
+
+
+def own_reads(u, rec):
+    """G-OWN: the account's own reads by the read host - the unit's last whole purchase by the rule found in its
+    market's orders by its client id, at its order's id, and its fills summing to what the unit holds of it; the
+    positions listed. A unit with none yet has the lists served alone."""
+    mine = [o for o in u.bought() if o.get("confirmed") and o.get("oid")]
+    pos = u.pages("/portfolio/positions", {"count_filter": "position", "limit": 1000, "subaccount": SUB},
+                  "market_positions")
+    if not mine:
+        rows = u.pages("/portfolio/fills", {"limit": 100, "subaccount": SUB}, "fills")
+        rec["own"], rec["G-OWN"] = "none yet", pos is not None and rows is not None
+        return
+    o = mine[-1]
+    f = u.find(o["ticker"], o["coid"], READS)
+    rows = u.pages("/portfolio/fills", {"ticker": o["ticker"], "order_id": o["oid"], "limit": 100, "subaccount": SUB},
+                   "fills")
+    got = sum((x["count"] for x in map(R.fill_row, rows or ()) if x is not None and x["oid"] == o["oid"]), Fr(0))
+    rec["own"] = {"ticker": o["ticker"], "found": f is not None, "fill": str(got), "positions": pos is not None}
+    rec["G-OWN"] = f is not None and f["order_id"] == o["oid"] and got == R.fx(o["fill"]) and pos is not None
+
+
+def reprove_flow(paths, k, tg, clock=time.time, sleep=time.sleep):
+    """G-REPROVE over the unit's own code and its own state: G-READY; G-STATE - a unit that served, by a code that was
+    proved, no stop record standing; G-FEED, every open market's tape read until none is behind; own_reads;
+    prove_order's; G-KEPT - the state file byte for byte as it stood and the order lines it held all there. It asks
+    nothing of the Boss: his «Стоп» and its record are the code the first prove's drill read. Returns the record."""
+    rec = {"code_sha256": code_sha(), "t": clock(), "kind": "reprove"}
+    kept, lines = R.read_text(paths.state, ""), R.read_text(paths.orders, "")
+    st = R.load_json(paths.state) or {}
+    prior = sorted({r.get("code_sha256") for r in (R.load_json(p) or {} for p in R.prove_paths(paths)) if r.get("pass")})
+    rec["prior"] = prior
+    rec["G-STATE"] = bool(st.get("served") and st.get("start_ts") and st.get("ceil") and prior) and \
+        R.stop_record(paths) is None
+    u = Unit(paths, k, tg, clock=clock, sleep=sleep, dry=True)
+    if rec["G-STATE"]:                   # in memory alone: a unit at its ceiling still proves its order path, two cents
+        u.st["ceil"] = str(R.fx(st["ceil"]) + REPROVE_CASH)
+    checks, f = ready_flow(u, REPROVE_CASH)
+    rec["ready"], rec["facts"] = checks, {x: str(v) if isinstance(v, Fr) else v for x, v in f.items()}
+    if not R.print_checks("G-READY", checks) or not rec["G-STATE"]:
+        rec["pass"] = False
+        return rec
+    try:
+        rec["G-FEED"] = feed_all(u, rec)
+        own_reads(u, rec)
+        prove_order(u, rec)
+    except (Stop, Wait) as s:
+        rec["stop"] = "%s %s" % (s.reason, s.detail)
+    rec["G-KEPT"] = R.read_text(paths.state, "") == kept and R.read_text(paths.orders, "").startswith(lines)
+    rec["pass"] = all(rec.get(g) for g in REPROVE)
+    return rec
+
+
+def mode_reprove(paths=P, transport=None, tg_transport=None, clock=time.time, sleep=time.sleep):
+    if transport is None:
+        ok, _checks = assert_kalshi_host()
+        assert ok, "BLOCKED: not the Kalshi host"
+        R.floors()
+    if R.proved(paths, code_sha()):
+        out("G-REPROVE read PASS for this code already: not run again")
+        return 0
+    k, tg = open_venue(paths, transport, tg_transport, clock, sleep)
+    rec = reprove_flow(paths, k, tg, clock, sleep)
+    n = len(R.prove_paths(paths)) + 1
+    R.write_private(os.path.join(paths.var, "prove-%d.json" % n), (json.dumps(
+        rec, sort_keys=True, indent=1, default=str) + "\n").encode())
+    for g in REPROVE:
+        out("%s %s" % (g, "PASS" if rec.get(g) else "FAIL"))
+    out("REPROVE record prove-%d.json: prior %s; feed %s; own %s; books %s; bought %s, on a connection opened before it "
+        "%s; a bid nothing meets: %s; stop %s" % (
+            n, [str(x)[:12] for x in rec["prior"]], rec.get("feed"), rec.get("own"), rec.get("books"), rec.get("buy"),
+            rec.get("warm"), rec.get("none"), rec.get("stop")))
+    out("G-REPROVE %s" % ("PASS" if rec["pass"] else "FAIL"))
     return 0 if rec["pass"] else 4
 
 
@@ -1321,13 +1481,15 @@ def live_checks(props, stop, events, span):
     mins = [e for e in events if e["k"] == "minute"]
     read = [e for e in mins if "missed" not in e]
     want = span // 60 * 3 // 4
+    lost = sum(1 for e in events if e["k"] == "result" and e.get("status") == "lost")
     return {"L1 the unit active and running": props.get("ActiveState") == "active" and props.get("SubState") == "running",
             "L2 no stop record": stop is None,
             "L3 one start, this code's; no error, no stop: starts %d, errors %d" % (c["start"], c["error"]):
                 [e.get("code_sha256") for e in events if e["k"] == "start"] == [code_sha()] and not c["error"] + c["stop"],
             "L4 at least %d whole minutes decided within %d s each: %d of %d" % (want, MINUTE_LATE_S, len(read), len(mins)):
                 len(read) >= want,
-            "L5 no hold: %d" % c["hold"]: c["hold"] == 0}, c
+            "L5 no hold: %d" % c["hold"]: c["hold"] == 0,
+            "L6 every order answered: %d of %d lost" % (lost, c["result"]): lost == 0}, c
 
 
 def mode_live(since, paths=P, clock=time.time):
@@ -1577,6 +1739,50 @@ class Fake:
             "id": self.chat if chat is None else chat, "type": "private"}}})
 
 
+class Wire:
+    """A connection of K2's Link to one of Kalshi's hosts before the stand-in, in Conn4's place. The read host serves a
+    GET and nothing else, the trading host everything but a GET - as Kalshi's page says each will - and refuses the
+    rest as its load balancer does. Opening one takes a quarter of a second; the host closes one idle for IDLE_S, and a
+    request sent on it has no answer."""
+    IDLE_S = 60
+    host = None                          # the stand-in's host of its own: its Fake, its clock and these counts
+
+    def __init__(self, name, _port, timeout=None, context=None):
+        self.name, self.timeout, self.sock = name, timeout, None
+
+    def connect(self):
+        n = Wire.host.wires
+        if self.name in Wire.host.cut:
+            raise OSError(113, "No route to host")
+        self.sock, n[self.name, "opened"] = types.SimpleNamespace(settimeout=lambda _s: None), n[self.name, "opened"] + 1
+        Wire.host.clk.sleep(0.25)
+        self.at = Wire.host.clk()
+
+    def close(self):
+        self.sock = None
+
+    def request(self, method, path_qs, body=None, headers=None):
+        COUNTS["requests"] -= 1          # Link counted a request of the network's
+        if self.sock is None:
+            Wire.host.wires[self.name, "cold"] += 1
+            self.connect()
+        self.sent = method, path_qs, list((headers or {}).items()), body
+
+    def getresponse(self):
+        h, (method, path_qs, headers, body) = Wire.host, self.sent
+        if h.clk() - self.at > self.IDLE_S:
+            h.wires[self.name, "dropped"] += 1
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+        if (method == "GET") != (self.name == K_READ) or self.name in h.refuse:
+            h.wires[self.name, "refused"] += 1
+            status, hdrs, data = 403, {}, b"<html><head><title>403 Forbidden</title></head></html>"
+        else:
+            status, hdrs, data, _src, _ms = h.fk.kalshi(method, K_HOST, path_qs, headers, body)
+        self.at = h.clk()
+        return types.SimpleNamespace(status=status, will_close=False, read=lambda: data, getheaders=lambda: list(
+            hdrs.items()))
+
+
 def trade(t, at, side, n, yes, i):
     """A trade's document as Kalshi's public tape gives it."""
     return {"ticker": t, "trade_id": "%s-%d" % (t, i), "created_time": iso(at), "taker_side": side, "is_block_trade": False,
@@ -1692,15 +1898,19 @@ def mode_selftest():
     ok(cap_of(Fr(3, 4), SIZE) == Fr(3, 4) + Fr(13125, 1000000) + Fr(1, 10000) and back_of({"fill": "1", "value": "1",
        "side": "no"}) == 0 and back_of({"fill": "1/2", "value": "1", "side": "yes"}) == Fr(1, 2), "a purchase's most, its pay")
     # the hook: KM1's policy over this unit's hosts, trees and modes
-    modes = ("serve", "host", "ready", "prove", "clear-stop", "status", "unit", "live")
-    ok((SIGNING, WRITERS, sorted(NET), EXECS) == (("serve", "ready", "prove"), ("serve", "prove", "clear-stop"), [
-        "clear-stop", "prove", "ready", "serve"], {"unit": ("systemctl",), "live": ("systemctl",)}), "what each mode may do")
+    modes = ("serve", "host", "ready", "prove", "reprove", "clear-stop", "status", "unit", "live")
+    ok((SIGNING, WRITERS, sorted(NET), EXECS) == (("serve", "ready", "prove", "reprove"), (
+        "serve", "prove", "reprove", "clear-stop"), ["clear-stop", "prove", "ready", "reprove", "serve"], {
+            "unit": ("systemctl",), "live": ("systemctl",)}), "what each mode may do")
     tp = Paths("/tmp/gf1-selftest-e", "/tmp/gf1-selftest-v")
     look, op = "socket.getaddrinfo", "open"
     ok(M.policy("serve", look, (K_HOST, 443, socket.AF_INET), tp) is None and M.policy(
         "serve", look, (K_HOST, 443, socket.AF_INET6), tp) and M.policy("serve", look, ("x.example", 443, socket.AF_INET), tp)
        and M.policy("status", look, (K_HOST, 443, socket.AF_INET), tp) and M.policy(
            "clear-stop", look, (K_HOST, 443, socket.AF_INET), tp), "IPv4 alone, and the hosts by mode")
+    ok([m for m in modes if M.policy(m, look, (K_READ, 443, socket.AF_INET), tp) is None] == ["serve", "ready", "prove",
+       "reprove"] and (K_HOST, K_READ) == ("external-api.kalshi.com", "external-api-read.kalshi.com"),
+       "Kalshi's read host in the modes that ask it")
     ok(all(M.policy(m, op, (tp.var + "/state.json", "w", None), tp) is None for m in WRITERS) and all(M.policy(
         m, op, (tp.var + "/state.json", "w", None), tp) for m in modes if m not in WRITERS) and M.policy(
             "serve", op, (tp.token, "w", None), tp) and M.policy("prove", op, ("/etc/passwd", "a", None), tp),
@@ -1720,6 +1930,7 @@ def mode_selftest():
         """A host of its own: its tree, its clock and its stand-in; `served` its state as a prove leaves it."""
 
         def __init__(self, world, at, served=True, **kw):
+            gc.collect()                 # what the hosts before it held is let go first: the self-test's peak
             trees[0] += 1
             root = "%s/%d" % (base, trees[0])
             os.makedirs(root + "/etc", 0o700)
@@ -1727,6 +1938,10 @@ def mode_selftest():
             self.p, self.clk = Paths(root + "/etc", root + "/var"), Clock(at)
             HOOK_PATHS[0] = self.p
             self.fk = Fake(self.clk, K.ed_public(kseed), kid, world, **kw)
+            self.net, self.wires, self.cut, self.refuse = Hosts(), collections.Counter(), set(), set()
+            self.net.read.clock = self.net.trade.clock = self.clk
+            Wire.host = self
+            wires.append(self.wires)
             for path, data in ((self.p.key, K.pem("PRIVATE KEY", K.PKCS8_PREFIX + kseed)), (self.p.pub, K.public_pem(
                     K.ed_public(kseed))), (self.p.keyid, kid + "\n"), (self.p.token, "987654321:" + "B" * 35 + "\n"), (
                         self.p.chat, "777003\n")):
@@ -1753,7 +1968,7 @@ def mode_selftest():
             keep, globals()["Unit"] = Unit, Kept
             try:
                 with under("serve"):
-                    rc = mode_serve(self.p, self.fk.kalshi, self.fk.telegram, self.clk, self.clk.sleep, loops)
+                    rc = mode_serve(self.p, self.net, self.fk.telegram, self.clk, self.clk.sleep, loops)
             finally:
                 globals()["Unit"] = keep
             return (rc, unit[0]) if unit else (rc, None)
@@ -1771,6 +1986,8 @@ def mode_selftest():
 
     def bought(u):
         return {(o["ticker"], o["side"]): (o["m"], R.fx(o["price"])) for o in u.bought()}
+    wires = []
+    R.Link.__call__.__globals__["Conn4"] = R.Conn4 = Wire
     try:
         # the unit's purchases are GF0's replay's: six hours of twelve markets, by market, side, minute and ask; a stop
         # and a start in the middle change none
@@ -2000,15 +2217,15 @@ def mode_selftest():
         h = Host(world, now + 7200, served=False)
         keep, globals()["PROVE_TRIES"] = PROVE_TRIES, 5
         with under("ready"):
-            ok(mode_ready(h.p, h.fk.kalshi, h.fk.telegram, h.clk, h.clk.sleep) == 0 and not os.listdir(h.p.var),
+            ok(mode_ready(h.p, h.net, h.fk.telegram, h.clk, h.clk.sleep) == 0 and not os.listdir(h.p.var),
                "G-READY, 7 of 7, writing nothing")
             h.fk.cash = Fr(34)
-            ok(mode_ready(h.p, h.fk.kalshi, h.fk.telegram, h.clk, h.clk.sleep) == 4, "short of cash: FAIL")
+            ok(mode_ready(h.p, h.net, h.fk.telegram, h.clk, h.clk.sleep) == 4, "short of cash: FAIL")
             h.fk.cash = Fr(48)
         h.fk.push("Стоп")
         h.fk.on_poll = [lambda: None] * 3 + [lambda: h.fk.push("Стоп")]
         with under("prove"):
-            ok(mode_prove(h.p, h.fk.kalshi, h.fk.telegram, h.clk, h.clk.sleep) == 0, "G-PROVE")
+            ok(mode_prove(h.p, h.net, h.fk.telegram, h.clk, h.clk.sleep) == 0, "G-PROVE")
         rec = R.load_json(h.p.var + "/prove-1.json")
         o, none = ([x_ for x_ in replay(R.read_text(h.p.orders).split("\n")).values() if x_["kind"] == k][0] for k in (
             "prove", "none"))
@@ -2020,7 +2237,7 @@ def mode_selftest():
         ok(len(ts) >= 200 and min(b_ - a_ for a_, b_ in zip(ts, ts[8:])) >= 8 * TAPE_GAP_S - GAP_S - 0.001,
            "its tapes four a second")
         with under("prove"):
-            ok(mode_prove(h.p, h.fk.kalshi, h.fk.telegram, h.clk, h.clk.sleep) == 0 and len(R.prove_paths(h.p)) == 1,
+            ok(mode_prove(h.p, h.net, h.fk.telegram, h.clk, h.clk.sleep) == 0 and len(R.prove_paths(h.p)) == 1,
                "proved once for its code")
         with under("clear-stop"):
             clear_stop(h.p, h.fk.telegram)
@@ -2036,7 +2253,9 @@ def mode_selftest():
         saved, os.environ["PATH"] = os.environ.get("PATH", ""), bindir + ":" + os.environ.get("PATH", "/usr/bin:/bin")
         try:
             with under("live"):
-                ok(mode_live(int(t0), h.p, h.clk) == 0, "G-LIVE, 5 of 5, over the unit's own journal")
+                ok(mode_live(int(t0), h.p, h.clk) == 0, "G-LIVE, 6 of 6, over the unit's own journal")
+                ok([v_ for st_ in ("lost", "none") for k_, v_ in live_checks({}, None, [{"k": "result", "status": st_}], 0)[
+                    0].items() if k_.startswith("L6")] == [False, True], "an order lost since the start: FAIL")
                 ok(mode_live(int(t0) - 4000, h.p, h.clk) == 4, "and FAIL over a span with too few minutes")
             with under("unit"):
                 ok(mode_unit("selftest") == 0, "systemd's read of the unit")
@@ -2046,8 +2265,124 @@ def mode_selftest():
             ok(mode_status(h.p) == 0, "its status")
         h = Host(world, now + 7200, served=False)
         with under("prove"):
-            ok(mode_prove(h.p, h.fk.kalshi, h.fk.telegram, h.clk, h.clk.sleep, 60) == 4 and h.reason() == "prove",
+            ok(mode_prove(h.p, h.net, h.fk.telegram, h.clk, h.clk.sleep, 60) == 4 and h.reason() == "prove",
                "no press of the button: G-PROVE FAIL, a stop record")
+        # Kalshi's two hosts, each by a connection of its own, opened anew where its host may have closed it
+        k_, h.wires, h.fk.log = open_venue(h.p)[0], collections.Counter(), []
+        n_ = k_.transport
+        ok(isinstance(n_, Hosts) and (n_.read.host, n_.trade.host) == (K_READ, K_HOST) and not h.wires, "the unit's own "
+           "client over Kalshi's two hosts, and no request in making it")
+        n_.read.clock = n_.trade.clock = h.clk
+        h.fk.kalshi = lambda method, _h, path_qs, headers, body=None, timeout=None: h.fk.log.append(
+            (method, path_qs, headers, body)) or (200, {}, b"{}", None, 1)
+
+        def ask(method, wait, warm=False):
+            h.clk.sleep(wait)
+            got = n_.warm() if warm else None
+            n_(method, "any", "/p?q=1", [("a", "b")], b"x" if method != "GET" else None)
+            return got, dict(h.wires)
+        R_, T_ = K_READ, K_HOST
+        ok([ask("GET", 0)[1], ask("POST", 0)[1], ask("DELETE", 19)[1]][2] == {(R_, "cold"): 1, (R_, "opened"): 1, (
+            T_, "cold"): 1, (T_, "opened"): 1} and h.fk.log == [(m_, "/p?q=1", [("a", "b")], None if m_ == "GET" else b"x")
+                                                               for m_ in ("GET", "POST", "DELETE")],
+           "a GET to the read host, everything else to the trading host, nothing else of it changed")
+        ok(ask("POST", 21)[1][T_, "opened"] == 2 and ask("POST", 3600)[1][T_, "opened"] == 3 and ask("GET", 0)[1][
+            R_, "opened"] == 2, "a connection its host may have closed is opened anew, whichever host's")
+        cold = h.wires[T_, "cold"], h.wires[R_, "cold"]
+        ok(ask("POST", 600, True)[0] is True and ask("GET", 3, True)[0] is True and cold == (h.wires[T_, "cold"], h.wires[
+            R_, "cold"]) and h.wires[T_, "opened"] == 4 and h.wires[R_, "opened"] == 3, "warmed: no request waits for one")
+        h.cut.add(K_HOST)
+        h.clk.sleep(60)
+        ok(n_.warm() is False and fails(lambda: n_("POST", "any", "/p", []), OSError) and ask("GET", 0) and not any(
+            k__[1] in ("dropped", "refused") for k__ in h.wires), "the trading host out of reach: the read host serves on")
+        # the reprove: this code over the state, the open purchases and the orders of a unit that serves by another's
+        h = u = held = None              # what the last flow holds is let go before the next is built
+        h = Host(world, now + 1800)
+
+        def reprove():
+            before = R.read_text(h.p.state), R.read_text(h.p.orders, "")
+            n_ = len([x_ for x_ in h.fk.log if x_[0] == "POST"])
+            with under("reprove"):
+                got = mode_reprove(h.p, h.net, h.fk.telegram, h.clk, h.clk.sleep)
+            now_ = R.read_text(h.p.state), R.read_text(h.p.orders, "")
+            rec_ = R.load_json(R.prove_paths(h.p)[-1]) if R.prove_paths(h.p) else {}
+            return got, rec_, now_[0] == before[0] and now_[1].startswith(before[1]), len(
+                [x_ for x_ in h.fk.log if x_[0] == "POST"]) - n_
+
+        def prior(passed_):
+            """The one prove record this code finds: another code's, passed or failed."""
+            for p_ in R.prove_paths(h.p):
+                os.remove(p_)
+            R.write_private(h.p.var + "/prove-1.json", json.dumps({"code_sha256": "0" * 64, "pass": passed_}).encode())
+        got = reprove()
+        ok(got[0] == 4 and not got[1]["G-STATE"] and got[2:] == (True, 0), "a unit never proved: no reprove, no order")
+        prior(True)
+        ok(reprove()[1]["G-STATE"] is False, "nor one that never served")
+        prior(True)
+        rc, u = h.serve(now + 7200)
+        held = [o_ for o_ in u.bought() if "value" not in o_]
+        h.fk.cash = Fr(1, 5)             # all but twenty cents of its money stands in purchases not settled
+        ok(rc == 0 and len(held) >= 3 and not u.st.get("hold") and u.money()["risk"] > Fr("47.98"),
+           "a unit that serves, its purchases open, at its ceiling: %d" % len(held))
+        prior(False)
+        got = reprove()
+        ok(got[0] == 4 and got[1]["G-STATE"] is False and got[2:] == (True, 0), "after a prove that failed: no reprove, "
+           "no order")
+        prior(True)
+        with under("ready"):
+            was = R.read_text(h.p.state), R.read_text(h.p.orders, ""), sorted(os.listdir(h.p.var)), len(h.fk.log)
+            ok(mode_ready(h.p, h.net, h.fk.telegram, h.clk, h.clk.sleep) == 0 and was[:3] == (R.read_text(
+                h.p.state), R.read_text(h.p.orders, ""), sorted(os.listdir(h.p.var))) and {x_[0] for x_ in h.fk.log[
+                    was[3]:]} == {"GET"}, "ready beside a unit that has served: ten cents asked, reads alone, none written")
+        h.fk.cash, keep_ = Fr("0.09"), h.fk.cash
+        with under("ready"):
+            ok(mode_ready(h.p, h.net, h.fk.telegram, h.clk, h.clk.sleep) == 4, "and short of the ten cents: FAIL")
+        got = reprove()
+        ok(got[0] == 4 and got[1]["G-STATE"] and got[2:] == (True, 0), "short of ten cents: FAIL at G-READY, no order")
+        h.fk.cash = keep_
+        h.fk.down["/markets/trades"] = h.clk() + 7200
+        got = reprove()
+        ok(got[0] == 4 and not got[1].get("G-FEED") and got[2], "the tapes unserved: FAIL, its state as it was")
+        h.fk.down.clear()
+        h.fk.down["/portfolio/fills"] = h.clk() + 7200
+        got = reprove()
+        ok(got[0] == 4 and got[1]["G-OWN"] is False and got[1]["G-FEED"] and got[2], "its fills unserved: FAIL, its state "
+           "as it was")
+        h.fk.down.clear()
+        h.refuse.add(K_READ)
+        got = reprove()
+        h.refuse.clear()
+        wires.remove(h.wires)            # its refusals are this check's
+        ok(got[0] == 4 and got[2:] == (True, 0), "the read host refusing every read: FAIL at G-READY, no order, its "
+           "state kept")
+        prior(True)
+        got = reprove()
+        o = u.bought()[-1]
+        ok(got[0] == 0 and all(got[1][g_] for g_ in REPROVE) and got[1]["prior"] == ["0" * 64] and got[2:] == (True, 2) and
+           got[1]["warm"] and got[1]["own"]["ticker"] == o["ticker"] and got[1]["own"]["fill"] == o["fill"] and
+           h.reason() is None and got[1]["ready"]["R3 the main account's cash on shard 0 at least 0,1 USD"],
+           "G-REPROVE, 8 of 8: two orders, its state kept, a unit at its ceiling")
+        ok(reprove()[0] == 0 and len(R.prove_paths(h.p)) == 2, "proved once for its code")
+        h = u = held = o = got = None
+        h = Host(world, now + 1800, cash=Fr(400))
+        h.put({"ceil": "400"})
+        prior(True)
+        rc, u = h.serve(now + 5400)
+        before, t0 = bought(u), h.clk()
+        ok(reprove()[0] == 0, "a reprove between two runs of the unit")
+        t1 = h.clk()
+        rc, u = h.serve(now + 9000)
+        want = replayed(world, now + 2400, now + 8900)
+        same = {k_: v_ for k_, v_ in want.items() if not t0 - 60 <= v_[0] <= t1 + 300}
+        ok(rc == 0 and before.items() <= bought(u).items() and len(before) >= 20 and len(bought(u)) - len(before) >= 5 and
+           same.items() <= bought(u).items() and set(bought(u)) <= set(replayed(world, 0, now + 9100)) and u.st["ceil"] ==
+           "400" and [x_["kind"] for x_ in u.orders.values()].count("prove") == 1 and all(x_["kind"] == "rule" for x_ in
+           u.bought()), "served on from its own state, its purchases the replay's: %d and %d" % (
+               len(before), len(bought(u))))
+        ok(max(e_["s"] for e_ in h.events("minute") if e_["n"]) < 0.25, "a whole minute's books read on a connection open")
+        ok(len(wires) > 30 and not [k_ for w_ in wires for k_ in w_ if k_[1] in ("refused", "dropped") or k_ == (
+            K_HOST, "cold")], "every flow: no read asked of the trading host, no order of the read host, none on a "
+           "connection its host had closed, each order on one opened before it")
         globals()["PROVE_TRIES"] = keep
         with under("host"):
             ok(len(assert_kalshi_host()[1]) == 5, "KH read under its own policy")
@@ -2067,11 +2402,12 @@ def main(argv):
     mode = argv[1] if len(argv) > 1 else ""
     MODE[0] = mode
     out("GF1 %s %s, python %s" % (PYFILE, " ".join(argv[1:]), sys.version.split()[0]))
-    run = {"serve": mode_serve, "host": mode_host, "ready": mode_ready, "prove": mode_prove, "clear-stop": clear_stop,
-           "status": mode_status, "selftest": mode_selftest, "unit": mode_unit, "live": mode_live}.get(mode)
+    run = {"serve": mode_serve, "host": mode_host, "ready": mode_ready, "prove": mode_prove, "reprove": mode_reprove,
+           "clear-stop": clear_stop, "status": mode_status, "selftest": mode_selftest, "unit": mode_unit,
+           "live": mode_live}.get(mode)
     try:
         if run is None or len(argv) != (3 if mode in ("unit", "live") else 2):
-            out("usage: gf1-bot.py serve|host|ready|prove|clear-stop|status|unit LABEL|live SINCE|selftest")
+            out("usage: gf1-bot.py serve|host|ready|prove|reprove|clear-stop|status|unit LABEL|live SINCE|selftest")
             return 2
         return run(*argv[2:])
     finally:
