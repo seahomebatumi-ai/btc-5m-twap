@@ -1,0 +1,33 @@
+# btc-5m-twap: TE1's unit, Kalshi's daily market of Truflation's electric-vehicle index bought by the metals' public
+# prices, up to ten contracts a purchase, from subaccount 1, from the Kalshi host in Stockholm (TZ-89, CANON PART II).
+# Installed byte for byte as /etc/systemd/system/te1-bot.service on the Kalshi host alone. Its stop is systemctl disable
+# --now: its orders are immediate or cancel, so none rests, and what it bought is held to settlement; the Boss's is
+# «Стоп» in the Telegram chat that was KM1's; the last, the deletion of the key km1-stockholm in his Kalshi account.
+# MemoryLow protects it from the reclaim the studio beside it would cause (map section 7 item 233).
+[Unit]
+Description=TE1 - Kalshi's market of Truflation's EV index by the metals' prices, from the Kalshi host
+Wants=network-online.target
+After=network-online.target time-sync.target
+StartLimitIntervalSec=3600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/root/te1-bot-svc
+ExecStart=/usr/bin/python3 -B -u /root/te1-bot-svc/te1-bot.py serve
+Environment=LC_ALL=C.UTF-8 TZ=UTC PYTHONIOENCODING=utf-8
+Restart=on-failure
+RestartSec=60
+RestartPreventExitStatus=2 3
+TimeoutStopSec=90
+MemoryMax=128M
+MemoryLow=64M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/te1-bot
+StandardOutput=append:/var/lib/te1-bot/service.log
+StandardError=append:/var/lib/te1-bot/service.log
+
+[Install]
+WantedBy=multi-user.target
