@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""TZ-84 - the live units' records, published once a day: what GF1, WX2 and KM1 wrote on the Kalshi host and what WX1's
-recorder wrote here, each day's in the month's Release, live-records-YYYY-MM, so that the Architect audits the robots
-from public bytes. A timer starts it on the capture host. On the Kalshi host nothing is installed, written or asked of a
-venue: this file goes there through ssh's standard input, reads, and answers with one tar stream.
+"""TZ-84 - the live units' records, published once a day: what GF1, TE1, WX2 and KM1 wrote on the Kalshi host and
+what WX1's recorder wrote here, each day's in the month's Release, live-records-YYYY-MM, so that the Architect audits
+the robots from public bytes. A timer starts it on the capture host. On the Kalshi host nothing is installed, written or
+asked of a venue: this file goes there through ssh's standard input, reads, and answers with one tar stream.
 
     run              the service's one mode: each source whose last whole UTC day is not published yet - its records
                      fetched, proved, uploaded and downloaded again with no credential, then a line in the ledger
@@ -19,7 +19,8 @@ venue: this file goes there through ssh's standard input, reads, and answers wit
                      standard input on the Kalshi host; selftest-k0, TZ-56a's checks
     fingerprint, number, scratch OWN, reclaim TREE...   TZ-56a's modes, under this TZ's names
 
-Written for CryptoTZ/TZ-84-live-records.md; the TZ is the specification. Standard library alone.
+Written for CryptoTZ/TZ-84-live-records.md, TE1 added for CryptoTZ/TZ-89-te1-unit.md. The TZ is the specification.
+Standard library alone.
 """
 
 import collections
@@ -54,13 +55,16 @@ K0 = ("tz56-k0-favourite.py", "7241a14afe5bde0bdeed37fb17bb9a45d59cc88e83ac31978
 
 LIVE = {"gf1": {"var": "/var/lib/gf1-bot", "etc": "/etc/kalshi-bot", "after": "2026-12-20", "orders": "0",
                 "secrets": ("telegram-token", "chat-id", "key-id")},
+        "te1": {"var": "/var/lib/te1-bot", "etc": "/etc/kalshi-bot/km1", "after": "2026-12-23", "orders": "0",
+                "secrets": ("telegram-token", "chat-id", "key-id")},      # KM1's key, bot and chat (TZ-89)
         "wx2": {"var": "/var/lib/wx2-bot", "etc": "/etc/wx2-bot", "after": "2026-12-21", "orders": "0",
                 "secrets": ("telegram-token", "chat-id")},
         "km1": {"var": "/var/lib/km1-bot", "etc": "/etc/kalshi-bot/km1", "after": "2026-12-19", "orders": "L500866",
                 "secrets": ("telegram-token", "chat-id", "key-id")}}      # its orders to there are TZ-77's Release's
 WX1_VAR, WX1_AFTER = "/var/lib/wx1-paper", "2026-12-20"
-ORDER = ("gf1", "wx2", "km1", "wx1")
-UNITS = ("gf1-bot.service", "wx2-bot.service", "km1-bot.service", "k2-bot.service", "kalshi-attest.timer")
+ORDER = ("gf1", "te1", "wx2", "km1", "wx1")
+UNITS = ("gf1-bot.service", "te1-bot.service", "wx2-bot.service", "km1-bot.service", "k2-bot.service",
+         "kalshi-attest.timer")
 SHOWN = ("ActiveState", "SubState", "MainPID", "NRestarts", "ExecMainStartTimestamp", "MemoryCurrent", "MemoryPeak")
 SMALL = re.compile(r"state\.json|stop\.json|service\.log|prove-[0-9]+\.json|stops/[0-9]+-[A-Za-z0-9-]+\.json")
 SMALL_MAX = 2000000                        # bytes: a small file above it is named and left
@@ -494,7 +498,7 @@ class Env:
 
 
 NOTES = """What the live units wrote, a day at a time, made by `live-records.timer` on the capture host \
-(CryptoTZ/TZ-84-live-records.md, research/tz84-live-records.py): GF1's and KM1's journals, orders and states, WX2's, \
+(CryptoTZ/TZ-84-live-records.md, research/tz84-live-records.py): GF1's, TE1's and KM1's journals, orders and states, WX2's, \
 and WX1's record of the stations' reports, the odds, the books and the forecasts. `<source>--<date>.tar.gz` (WX1's \
 `.tar`) holds everything since the asset before it, up to the end of that UTC date, its last member MANIFEST.json; \
 `ledger--<date>.jsonl` names every asset by its SHA-256. Tokens, chat and key ids, addresses and private keys' forms are \
@@ -1044,14 +1048,15 @@ def mode_selftest_in(base):
     ok(code == 0 and all(x in said for x in ("P-SSH PASS", "P-TOKEN PASS", "P-DOWNLOAD PASS")), "the probe: " + said)
     env.free = 1
     code, said = quiet(run, env)
-    ok(code == 1 and said.count("no room") == 4 and not hub.data.keys() - {k for k, v in hub.data.items() if
+    ok(code == 1 and said.count("no room") == len(ORDER) and not hub.data.keys() - {k for k, v in hub.data.items() if
        v[1].startswith("ledger--")}, "without room nothing is fetched")
     env.free, env.down, hub.slow = 10 ** 11, 1, 2
     code, said = quiet(run, env)
     rows = env.ledger()
     fail = [r for r in rows if r["k"] == "fail"][-1]
     ok(code == 1 and fail["source"] == "gf1" and "exit 255" in fail["why"] and "203.0" not in fail["why"] and
-       [r["source"] for r in rows if r["k"] == "asset"] == ["wx2", "km1", "wx1"], "a source that fails, fails alone: " + said)
+       [r["source"] for r in rows if r["k"] == "asset"] == ["te1", "wx2", "km1", "wx1"],
+       "a source that fails, fails alone: " + said)
     ok("G-FIRST FAIL: not published: gf1" in quiet(first, env, 0)[1], "G-FIRST names the source not published")
     hub.break_next = 1
     code, said = quiet(run, env)
@@ -1065,7 +1070,7 @@ def mode_selftest_in(base):
     calls = hub.calls
     ok(quiet(run, env)[0] == 0 and hub.calls == calls and len(env.ledger()) == len(rows), "nothing due, nothing asked")
     code, said = quiet(first, env, int(env.t0) - 1)
-    ok(code == 0 and "G-FIRST PASS: 4 of 4" in said and "HOST km1" in said and "FAILED at" in said, "G-FIRST: " + said)
+    ok(code == 0 and "G-FIRST PASS: 5 of 5" in said and "HOST km1" in said and "FAILED at" in said, "G-FIRST: " + said)
     ok(quiet(first, env, int(env.t0) + 60)[0] == 3, "NOT YET before a run has ended")
     for hub.lost in ("km1--%s.tar.gz" % until, "ledger--%s.jsonl" % until):
         ok(quiet(first, env, 0)[0] == 1, "an asset that does not download fails it: " + hub.lost)
@@ -1084,7 +1089,7 @@ def mode_selftest_in(base):
     code = subprocess.run(["python3", "-c", """if 1:
         import gzip, sys
         root, day = sys.argv[1:]
-        for s in ("gf1", "km1", "wx2"):
+        for s in ("gf1", "te1", "km1", "wx2"):
             open("%s/var/lib/%s-bot/journal/%s.jsonl" % (root, s, day), "w").write('{"new": 1}\\n')
         open(root + "/var/lib/km1-bot/orders.jsonl", "a").write('ne"}\\n{"next": 2}\\n{"ha')
         open(root + "/var/lib/gf1-bot/orders.jsonl", "w").write('{"again": 1}\\n')
